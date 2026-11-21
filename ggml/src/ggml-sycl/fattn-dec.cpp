@@ -700,6 +700,13 @@ typedef float    dp_float8 __attribute__((ext_vector_type(8)));
 typedef unsigned dp_uint4  __attribute__((ext_vector_type(4)));
 }
 
+// ARC-LAB: spread the four 2-bit codes of an 8-bit chunk to the low nibbles of a dword's 4 bytes (bits 0, 8, 16, 24).
+// The pq2_0m Q.K unpack puts element 4 x + l's code into byte l of an s4 dword, so one call per 8-bit chunk of u0 and one
+// (shifted by 4) of u1 builds 4 elements: 3 masks, 3 shifts and 3 ors per chunk instead of 4 shifts, 8 masks and 8 ors.
+static inline uint32_t pq2_spread_nib(uint32_t v) {
+    return (v & 0x03u) | ((v & 0x0Cu) << 6) | ((v & 0x30u) << 12) | ((v & 0xC0u) << 18);
+}
+
 // ST = 1 (GGML_SYCL_FA_DEC_STAGE, D 256 only): each key tile of K, then of V, is first copied into SLM with coalesced loads
 // (consecutive work-items read consecutive dwords of a key row) and the lane = key reads come from there (row stride 37
 // dwords: conflict-free). Without it every lane reads its own key straight from memory: 16 cache lines per load
@@ -1115,7 +1122,12 @@ static void fattn_dec_q4_0_dpas(const char * Q, const char * K, const char * V, 
 //   P.V: f16 DPAS as in the q4_0 kernel, but subgroup w owns the 16 dims of one qs dword, so a key costs 2 dwords (scale and
 //        offset, then all 16 codes) instead of 5.
 // K_IS_PQ2 = false is the asymmetric cache (q4_0 K, pq2_0m V): the Q.K phase is then the q4_0 one, P.V stays pq2_0m.
-template <int D, int G, int NQ, int KG, int TC, int BL, bool K_IS_PQ2>
+// ST = 1 (GGML_SYCL_FA_DEC_STAGE, D 256 only): as in fattn_dec_q4_0_dpas, each key tile of K, then of V, is first copied
+// into SLM with coalesced loads (consecutive work-items read consecutive dwords of a key row) and the lane = key reads come
+// from there: a 72-byte pq2_0m row (18 dwords) with the odd stride 19, a 144-byte q4_0 K row (36 dwords) with 37, so those
+// reads are conflict-free. The V copy is issued before the softmax and shares its barrier. SLM: 128 keys x 19 dwords =
+// 9.7 KB for a pq2_0m K, 18.9 KB for a q4_0 K (the q4_0 staged kernel's size).
+template <int D, int G, int NQ, int KG, int TC, int BL, bool K_IS_PQ2, int ST = 0>
 static void fattn_dec_pq2_0m_dpas(const char * Q, const char * K, const char * V, const char * mask, float * dst,
                                  float * parts, sycl::float2 * meta, float scale, int ne01, int ne02, int ne11,
                                  int nkvh, int ne03, int64_t nb01, int64_t nb02, int64_t nb03, int64_t nb11,
@@ -1135,14 +1147,25 @@ static void fattn_dec_pq2_0m_dpas(const char * Q, const char * K, const char * V
     constexpr int RT16 = R16 / 16;
     constexpr int PS   = TK + 16;            // f16 row stride of P ([row][key]); 32-byte aligned rows, fewer bank conflicts
     constexpr int BW   = (int) sizeof(block_pq2_0m) / 4;  // 9 dwords per block: d, m, then 8 dwords of 2-bit codes
+    constexpr int RWP  = NBQ * BW;           // dwords per pq2_0m key / value row (18 at D 256: two 36-byte blocks)
+    constexpr int SWP  = RWP + 1;            // SLM row stride, odd: no bank conflicts on the lane = key reads
+    constexpr int RWQ  = NB * 18 / 4;        // dwords per q4_0 key row (36 at D 256, the asymmetric q4_0 K cache)
+    constexpr int SWQ  = RWQ + 1;
+    constexpr int SWK  = K_IS_PQ2 ? SWP : SWQ;  // the K side's staged row stride (V is always pq2_0m)
     static_assert(D == 256 && DPS == QK_PQ2_0 / 8, "the pq2_0m P.V phase maps one qs dword of codes per subgroup");
+    static_assert(RWQ % 4 == 0 && SWP % 2 == 1 && SWQ % 2 == 1, "staged rows are dword multiples");
     static_assert(sizeof(block_pq2_0m) % 4 == 0 && (int) sizeof(block_pq2_0m) == 4 * BW, "pq2_0m rows are dword multiples");
     const int nqc = (ne01 + NQ - 1) / NQ;    // token chunks
+    // ARC-LAB: GGML_SYCL_FA_DEC_PF: prefetch the next phase's key rows while this phase computes: 1 = into L1 (default),
+    // 2 = into L3, 0 = off. A 72-byte pq2_0m row spans 2 cache lines from its start (+0, +64), a q4_0 row 3.
+    const int pf = ggml_sycl_knob("GGML_SYCL_FA_DEC_PF", 1);
 
     stream->submit([&](sycl::handler & cgh) {
         sycl::local_accessor<dp_short8, 1> sQ8(sycl::range<1>(RT * NB * 16), cgh);   // [tile][window][lane] -> 8 rows
         sycl::local_accessor<dp_float8, 1> sDQ(sycl::range<1>(RT * NB), cgh);       // [tile][window] -> 8 rows
         sycl::local_accessor<dp_float8, 1> sQsum(sycl::range<1>(K_IS_PQ2 ? RT * NBQ : 1), cgh);  // [tile][block] -> 8 rows
+        // staged K or V tile: pq2_0m rows (stride SWP) for both when K_IS_PQ2, else q4_0 K rows (stride SWQ) then pq2_0m V
+        sycl::local_accessor<uint32_t, 1>  sKV(sycl::range<1>(ST ? TK * (K_IS_PQ2 ? SWP : SWQ) : 1), cgh);
         sycl::local_accessor<float, 1>     sS(sycl::range<1>(RP * TK), cgh);        // [row][key]
         sycl::local_accessor<dp_int8, 1>   sP(sycl::range<1>(R16 * PS / 16), cgh);   // P f16 [row][key], rows of PS halves
         sycl::local_accessor<float, 1>     sM(sycl::range<1>(R16), cgh);
@@ -1226,13 +1249,90 @@ static void fattn_dec_pq2_0m_dpas(const char * Q, const char * K, const char * V
                 // those dims are the 16 codes of qs dword ws of pq2_0m block vb (dims 128 vb + 16 ws .. + 15)
                 const int vb = (DPS * w) / QK_PQ2_0, ws = ((DPS * w) % QK_PQ2_0) / 16;
 
+                // coalesced copy of the tile's pq2_0m rows (72 bytes = 18 dwords) into SLM: consecutive work-items read
+                // consecutive dwords of a row, all loads issued before any SLM store so they overlap (rows past k_end repeat
+                // key k_begin, exactly as the direct path)
+                [[maybe_unused]] auto stage_pq2 = [&](const char * base, int64_t nb, int t0) {
+                    constexpr int RV = RWP, NV = TK * RV, PER = (NV + DEC_WG - 1) / DEC_WG;
+                    uint32_t v[PER];
+#pragma unroll
+                    for (int i = 0; i < PER; ++i) {
+                        const int e = tid + i * DEC_WG;
+                        if (e < NV) {
+                            const int key = e / RV, q = e - key * RV;
+                            const int j   = t0 + key < k_end ? t0 + key : k_begin;
+                            v[i] = ((const uint32_t *) (base + (int64_t) j * nb))[q];
+                        }
+                    }
+#pragma unroll
+                    for (int i = 0; i < PER; ++i) {
+                        const int e = tid + i * DEC_WG;
+                        if (e < NV) {
+                            const int key = e / RV, q = e - key * RV;
+                            sKV[key * SWP + q] = v[i];
+                        }
+                    }
+                };
+                // the same for the asymmetric cache's q4_0 K rows (144 bytes, 16-byte aligned: 9 loads of 16 bytes, stride SWQ)
+                [[maybe_unused]] auto stage_q4 = [&](const char * base, int64_t nb, int t0) {
+                    constexpr int RV = RWQ / 4, NV = TK * RV, PER = (NV + DEC_WG - 1) / DEC_WG;
+                    sycl::uint4 v[PER];
+#pragma unroll
+                    for (int i = 0; i < PER; ++i) {
+                        const int e = tid + i * DEC_WG;
+                        if (e < NV) {
+                            const int key = e / RV, q = e - key * RV;
+                            const int j   = t0 + key < k_end ? t0 + key : k_begin;
+                            v[i] = ((const sycl::uint4 *) (base + (int64_t) j * nb))[q];
+                        }
+                    }
+#pragma unroll
+                    for (int i = 0; i < PER; ++i) {
+                        const int e = tid + i * DEC_WG;
+                        if (e < NV) {
+                            const int key = e / RV, q = e - key * RV, o = key * SWQ + 4 * q;
+                            sKV[o] = v[i][0]; sKV[o + 1] = v[i][1]; sKV[o + 2] = v[i][2]; sKV[o + 3] = v[i][3];
+                        }
+                    }
+                };
+
+                // nlines cache lines per row from its start (+0, +64, +128): 2 for a 72-byte pq2_0m row, 3 for a 144-byte q4_0 row
+                auto prefetch_rows = [&](const char * base, int64_t nb, int t0n, int nlines) {
+                    if (pf == 0 || t0n >= k_end) {
+                        return;
+                    }
+                    for (int e = tid; e < TK * nlines; e += DEC_WG) {
+                        const int j = t0n + e / nlines;
+                        if (j < k_end) {
+                            void * pa = (void *) (base + (int64_t) j * nb + (e % nlines) * 64);
+                            if (pf == 2) {
+                                sycl::ext::oneapi::experimental::prefetch(pa, sycl::ext::oneapi::experimental::properties{ sycl::ext::oneapi::experimental::prefetch_hint_L3 });
+                            } else {
+                                sycl::ext::oneapi::experimental::prefetch(pa, sycl::ext::oneapi::experimental::properties{ sycl::ext::oneapi::experimental::prefetch_hint_L1 });
+                            }
+                        }
+                    }
+                };
+
                 for (int t0 = k_begin; t0 < k_end; t0 += TK) {
+                    if constexpr (ST) {
+                        if constexpr (K_IS_PQ2) {
+                            stage_pq2(Kh, nb11, t0);
+                        } else {
+                            stage_q4(Kh, nb11, t0);
+                        }
+                        it.barrier(sycl::access::fence_space::local_space);
+                    }
+                    prefetch_rows(Vh, nb21, t0, 2);  // V of this tile is read right after Q.K
                     // ---- S = Q K^T: job = (key group, chunk of TC row tiles)
                     for (int job = w; job < KG * NCH; job += NSG) {
                         const int  kg = job % KG, ch = job / KG;
                         const int  j  = t0 + kg * 16 + lane;
                         const bool jv = j < k_end;
-                        const uint32_t * kr = (const uint32_t *) (Kh + (int64_t) (jv ? j : k_begin) * nb11);
+                        [[maybe_unused]] const uint32_t * kr = (const uint32_t *) (Kh + (int64_t) (jv ? j : k_begin) * nb11);
+                        // dword q of this lane's key row: the staged tile when ST, else the key's own row
+                        const int      krow = (kg * 16 + lane) * SWK;
+                        auto           krd  = [&](int q) -> uint32_t { return ST ? sKV[krow + q] : kr[q]; };
                         dp_float8 s[TC];
 #pragma unroll
                         for (int tt = 0; tt < TC; ++tt) {
@@ -1242,24 +1342,21 @@ static void fattn_dec_pq2_0m_dpas(const char * Q, const char * K, const char * V
 #pragma unroll
                             for (int b = 0; b < NBQ; ++b) {
                                 // block b = dwords 9 b .. 9 b + 8: fp16 offset m in the high half of the first, then 128 codes
-                                const uint32_t hwp = kr[b * BW];
+                                const uint32_t hwp = krd(b * BW);
                                 const float    dk  = static_cast<float>(sycl::bit_cast<sycl::half>((uint16_t) (hwp & 0xFFFFu)));
                                 const float    mk  = static_cast<float>(sycl::bit_cast<sycl::half>((uint16_t) (hwp >> 16)));
 #pragma unroll
                                 for (int sb = 0; sb < 4; ++sb) {  // 32-element DPAS windows
-                                    const uint32_t u0 = kr[b * BW + 1 + 2 * sb];  // dims  0 .. 15 of the window
-                                    const uint32_t u1 = kr[b * BW + 2 + 2 * sb];  // dims 16 .. 31 of the window
+                                    const uint32_t u0 = krd(b * BW + 1 + 2 * sb);  // dims  0 .. 15 of the window
+                                    const uint32_t u1 = krd(b * BW + 2 + 2 * sb);  // dims 16 .. 31 of the window
                                     dp_int4 bv;
 #pragma unroll
                                     for (int x = 0; x < 4; ++x) {
+                                        // byte l of bv[x] holds element 4 x + l: low nibble its code from u0, high nibble the same
+                                        // element's code from u1. Spreading the 8-bit chunk's four 2-bit fields to bit 0, 8, 16
+                                        // and 24 is 9 ops, so 4 elements cost 23 ops, bit for bit the scalar loop's result.
                                         const uint32_t a = (u0 >> (8 * x)) & 0xFFu, c = (u1 >> (8 * x)) & 0xFFu;
-                                        uint32_t       d4 = 0;
-#pragma unroll
-                                        for (int l = 0; l < 4; ++l) {  // byte l of d4: low nibble dim 4 x + l, high nibble the same + 16
-                                            const uint32_t lo = (a >> (2 * l)) & 3u, hi = (c >> (2 * l)) & 3u;
-                                            d4 |= (lo | (hi << 4)) << (8 * l);
-                                        }
-                                        bv[x] = (int) d4;
+                                        bv[x] = (int) (pq2_spread_nib(a) | (pq2_spread_nib(c) << 4));
                                     }
                                     const int sbx = b * 4 + sb;  // 32-element window index inside the row (matches sQ8 / sDQ)
 #pragma unroll
@@ -1286,7 +1383,7 @@ static void fattn_dec_pq2_0m_dpas(const char * Q, const char * K, const char * V
                             for (int b = 0; b < NB; ++b) {
                                 const int o0 = 18 * b;  // even b: dword aligned; odd b: 2 bytes in
                                 const int      wd = o0 / 4;
-                                const uint32_t k0 = kr[wd], k1 = kr[wd + 1], k2 = kr[wd + 2], k3 = kr[wd + 3], k4 = kr[wd + 4];
+                                const uint32_t k0 = krd(wd), k1 = krd(wd + 1), k2 = krd(wd + 2), k3 = krd(wd + 3), k4 = krd(wd + 4);
                                 uint32_t sc, q0, q1, q2, q3;
                                 if ((o0 & 3) == 0) {
                                     sc = k0 & 0xFFFFu;
@@ -1329,6 +1426,9 @@ static void fattn_dec_pq2_0m_dpas(const char * Q, const char * K, const char * V
                         }
                     }
                     it.barrier(sycl::access::fence_space::local_space);
+                    if constexpr (ST) {
+                        stage_pq2(Vh, nb21, t0);  // K is done; the softmax below does not touch sKV
+                    }
 
                     // ---- online softmax per row -> P (f16, DPAS A layout)
                     for (int r = w; r < R; r += NSG) {
@@ -1359,6 +1459,7 @@ static void fattn_dec_pq2_0m_dpas(const char * Q, const char * K, const char * V
                     }
                     it.barrier(sycl::access::fence_space::local_space);
 
+                    prefetch_rows(Kh, nb11, t0 + TK, K_IS_PQ2 ? 2 : 3);  // next tile's K, read after this P.V
                     // ---- O^T = diag(alpha) O^T + V^T P^T: A = V^T (8 dims x 16 keys, lane = key), B = P^T (16 keys x 16 rows)
 #pragma unroll
                     for (int t = 0; t < RT16; ++t) {
@@ -1374,8 +1475,9 @@ static void fattn_dec_pq2_0m_dpas(const char * Q, const char * K, const char * V
                         const bool jv = j < k_end;
                         const uint32_t * vr = (const uint32_t *) (Vh + (int64_t) (jv ? j : k_begin) * nb21);
                         // this subgroup's 16 dims: the block's fp16 scale and offset, then all 16 codes in one dword
-                        const uint32_t vh = vr[vb * BW];
-                        const uint32_t vq = vr[vb * BW + 1 + ws];
+                        const int      vrow = (kg * 16 + lane) * SWP;
+                        const uint32_t vh = ST ? sKV[vrow + vb * BW] : vr[vb * BW];
+                        const uint32_t vq = ST ? sKV[vrow + vb * BW + 1 + ws] : vr[vb * BW + 1 + ws];
                         const float    dv = static_cast<float>(sycl::bit_cast<sycl::half>((uint16_t) (vh & 0xFFFFu)));
                         const float    mv = static_cast<float>(sycl::bit_cast<sycl::half>((uint16_t) (vh >> 16)));
                         dp_short8 va[XT];
@@ -1546,7 +1648,11 @@ void ggml_sycl_flash_attn_ext_dec(ggml_backend_sycl_context & ctx, ggml_tensor *
     const int nq5 = (dpas && !d512 && !g2 && ne01 == 5) ? nq5_env : 0;
     // the SLM staging copies 16-byte chunks of a row, which a 72-byte pq2_0m row cannot do
     const bool stage = dpas && stage_env && !d512 && !g2 && !pq2 && (nq == 1 || nq5 == 2) && !(b2d && b2d_env >= 2 && nq == 1);
+    // ARC-LAB: the same SLM staging for the pq2_0m cache, single-token decode only (128-key tiles, KG 8: 128 x 19 dwords =
+    // 9.7 KB for a 72-byte row; a q4_0 K row is 144 bytes, 18.9 KB, still the q4_0 staged kernel's size). 2+ tokens keep ST 0.
+    const bool stage_pq2 = dpas && stage_env && pq2 && nq == 1;
     const int tk   = (d512 || g2) ? (nq == 1 ? 256 : 128)
+                   : stage_pq2 ? 128
                    : nq5 == 3 ? 256
                    : (stage || nq5) ? 128
                    : dpas ? (nq == 1 ? 256 : nq == 2 ? 128 : nq == 4 ? 256 : 128) : nq == 8 ? 32 : nq == 4 ? 64 : 128;
@@ -1587,22 +1693,22 @@ void ggml_sycl_flash_attn_ext_dec(ggml_backend_sycl_context & ctx, ggml_tensor *
 #define FATTN_DEC_DPAS(NQ_, KG_, TC_) do { switch (bl) {                                                                   \
         case 3: FATTN_DEC_DPAS_BL(NQ_, KG_, TC_, 3); break; case 2: FATTN_DEC_DPAS_BL(NQ_, KG_, TC_, 2); break;            \
         case 1: FATTN_DEC_DPAS_BL(NQ_, KG_, TC_, 1); break; default: FATTN_DEC_DPAS_BL(NQ_, KG_, TC_, 0); break; } } while (0)
-    // ARC-LAB pq2_0m cache: per-lane reads only (no SLM staging, no 2D block loads), so BL carries just the GRF choice
-#define FATTN_DEC_PQ2_T(NQ_, KG_, TC_, KP_, BLQ_) fattn_dec_pq2_0m_dpas<DEC_D, 6, NQ_, KG_, TC_, BLQ_, KP_>((const char *) Q->data, \
+    // ARC-LAB pq2_0m cache: BL carries just the GRF choice (no 2D block loads); ST_ 1 = SLM-staged tiles
+#define FATTN_DEC_PQ2_T(NQ_, KG_, TC_, KP_, BLQ_, ST_) fattn_dec_pq2_0m_dpas<DEC_D, 6, NQ_, KG_, TC_, BLQ_, KP_, ST_>((const char *) Q->data, \
         (const char *) K->data, (const char *) V->data, mdata, (float *) dst->data, parts.get(), meta.get(), scale, ne01,           \
         (int) Q->ne[2], ne11, (int) K->ne[2], (int) Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3], K->nb[1], K->nb[2], K->nb[3],          \
         V->nb[1], V->nb[2], V->nb[3], nb31, nb33, ne33, nsplit, chunk, stream)
-#define FATTN_DEC_PQ2_K(NQ_, KG_, TC_, KP_) do { switch (bl) {                                                              \
-        case 2: FATTN_DEC_PQ2_T(NQ_, KG_, TC_, KP_, 2); break; default: FATTN_DEC_PQ2_T(NQ_, KG_, TC_, KP_, 0); break; } } while (0)
-#define FATTN_DEC_PQ2(NQ_, KG_, TC_) do { if (K->type == GGML_TYPE_PQ2_0M) {                                              \
-        FATTN_DEC_PQ2_K(NQ_, KG_, TC_, true); } else { FATTN_DEC_PQ2_K(NQ_, KG_, TC_, false); } } while (0)
+#define FATTN_DEC_PQ2_K(NQ_, KG_, TC_, KP_, ST_) do { switch (bl) {                                                         \
+        case 2: FATTN_DEC_PQ2_T(NQ_, KG_, TC_, KP_, 2, ST_); break; default: FATTN_DEC_PQ2_T(NQ_, KG_, TC_, KP_, 0, ST_); break; } } while (0)
+#define FATTN_DEC_PQ2(NQ_, KG_, TC_, ST_) do { if (K->type == GGML_TYPE_PQ2_0M) {                                         \
+        FATTN_DEC_PQ2_K(NQ_, KG_, TC_, true, ST_); } else { FATTN_DEC_PQ2_K(NQ_, KG_, TC_, false, ST_); } } while (0)
     if (pq2) {
         switch (nq) {
-            case 1: FATTN_DEC_PQ2(1, 16, 1); break;
-            case 2: FATTN_DEC_PQ2(2, 8, 1); break;
-            case 4: FATTN_DEC_PQ2(4, 16, 3); break;
-            case 5: FATTN_DEC_PQ2(5, 8, 2); break;   // MTP verify batch: 30 rows = 4 tiles, 8 key groups x 2
-            default: FATTN_DEC_PQ2(8, 8, 3); break;  // 48 rows = 6 tiles, 8 key groups x 2
+            case 1: if (stage_pq2) { FATTN_DEC_PQ2(1, 8, 1, 1); } else { FATTN_DEC_PQ2(1, 16, 1, 0); } break;
+            case 2: FATTN_DEC_PQ2(2, 8, 1, 0); break;
+            case 4: FATTN_DEC_PQ2(4, 16, 3, 0); break;
+            case 5: FATTN_DEC_PQ2(5, 8, 2, 0); break;   // MTP verify batch: 30 rows = 4 tiles, 8 key groups x 2
+            default: FATTN_DEC_PQ2(8, 8, 3, 0); break;  // 48 rows = 6 tiles, 8 key groups x 2
         }
     } else if (d512) {
 #define FATTN_DEC_DPAS512(NQ_, KG_, TC_) fattn_dec_q4_0_dpas<512, 16, NQ_, KG_, TC_>((const char *) Q->data, (const char *) K->data, \
