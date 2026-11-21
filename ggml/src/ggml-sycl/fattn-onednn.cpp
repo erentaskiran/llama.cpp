@@ -16,13 +16,17 @@
 #define GGML_SYCL_FA_ONEDNN_MIN_Q 32
 
 // Default KV-length ceiling for a *quantized* KV cache (GGML_SYCL_FA_ONEDNN_MAX_KV_QUANT).
-// A quantized cache has to be staged as a dense F16 copy of K and V for the graph; at 128K-256K
-// those two copies are several hundred MiB each and the allocation OOMs a 12 GiB card. Past the
-// cap oneDNN declines and prefill takes the bounded-chunk MKL-FA path (32 MiB scratch) instead.
-// 0 = unlimited, negative = never stage a quantized cache through oneDNN.
-static int ggml_sycl_fa_onednn_max_kv_quant() {
-    static const int cap = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN_MAX_KV_QUANT", 131072);
-    return cap;
+// A quantized cache has to be staged as a dense F16 copy of K and V for the graph. On B580 (12 GiB):
+// - q4_0 / q8_0 hit xe watchdog DEVICE_LOST past ~96K (98304); 90K runs cleanly at ~673 tok/s.
+// - pq2_0m uses half the KV VRAM (1.125 GiB @ 128K) and runs cleanly through 128K+8K (139264) at ~558 tok/s.
+// Past the cap oneDNN declines and prefill takes the bounded-chunk MKL-FA path (32 MiB scratch) instead.
+// Explicit GGML_SYCL_FA_ONEDNN_MAX_KV_QUANT overrides both defaults (0 = unlimited, negative = disabled).
+static int ggml_sycl_fa_onednn_max_kv_quant(bool is_pq2) {
+    static const char * env = std::getenv("GGML_SYCL_FA_ONEDNN_MAX_KV_QUANT");
+    if (env != nullptr) {
+        return std::atoi(env);
+    }
+    return is_pq2 ? 139264 : 98304;
 }
 
 static int ggml_sycl_fa_onednn_min_kv_quant() {
@@ -91,7 +95,8 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use
         // VRAM guard for the staged F16 copy of a quantized cache. Only when the user set no
         // explicit KV ceiling: an explicit GGML_SYCL_FA_ONEDNN_MAX_KV always wins.
         if (g_ggml_sycl_fa_onednn_max_kv == 0) {
-            const int quant_cap = ggml_sycl_fa_onednn_max_kv_quant();
+            const bool is_pq2 = kt == GGML_TYPE_PQ2_0M && vt == GGML_TYPE_PQ2_0M;
+            const int quant_cap = ggml_sycl_fa_onednn_max_kv_quant(is_pq2);
             if (quant_cap < 0 || (quant_cap > 0 && K->ne[1] > (int64_t) quant_cap)) {
                 return false;
             }
