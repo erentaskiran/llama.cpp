@@ -639,6 +639,232 @@ static void dequantize_block_nc_sycl(const void *    vx,
                              dequantize_block_nc<qk, qr, dequantize_kernel>(vx, y, ne00, ne01, ne02, s01, s02, s03);
                          });
 }
+
+// ---------------------------------------------------------------------------
+// Vectorized dequantization for PQ2_0M and Q4_0.
+//
+// dequantize_block_nc_sycl (above) emits 2 fp16 values per work-item with two
+// scattered stores and leaves half of every 256-thread work-group idle when a
+// row is only one or two blocks wide (D = 256 with QK_PQ2_0 = 128, or D = 256
+// with QK4_0 = 32 -> threads with i00 >= ne00 return immediately).
+//
+// The kernels below emit 8 consecutive fp16 values per work-item, which are
+// exactly 2 qs bytes of a PQ2_0M block (16 work-items per 128-element block) or
+// 8 elements of a Q4_0 split-half block (4 work-items per 32-element block),
+// and write them with one coalesced 16-byte vec<half, 8> store. The work-group
+// is shaped so that no lane is idle: dim 2 covers `lpr` work-items of a row,
+// dim 1 covers `rpg` rows picked so lpr * rpg <= 256.
+// ---------------------------------------------------------------------------
+
+struct nc_vec_config {
+    int64_t lpr;     // work-items per row along dim 2
+    int64_t rpg;     // rows per work-group along dim 1
+    int64_t n_chunk; // dim-2 group count per row (only > 1 when one row needs > 256 work-items)
+};
+
+template <int64_t elems>
+static nc_vec_config nc_vec_config_for(const int64_t ne00, const int64_t ne01) {
+    constexpr int64_t max_wg = SYCL_DEQUANTIZE_BLOCK_SIZE;
+    const int64_t     wpr    = (ne00 + elems - 1) / elems; // work-items per row
+    nc_vec_config     cfg;
+    if (wpr >= max_wg) {
+        cfg.lpr     = max_wg;
+        cfg.n_chunk = (wpr + max_wg - 1) / max_wg;
+        cfg.rpg     = 1;
+    } else {
+        cfg.lpr     = wpr;
+        cfg.n_chunk = 1;
+        // as many rows per work-group as fit, but never more than there are
+        cfg.rpg     = ne01 < max_wg / wpr ? ne01 : max_wg / wpr;
+    }
+    return cfg;
+}
+
+// y[j] of one PQ2_0M block: y = m + q * d, q = (qs[j/4] >> (2*(j%4))) & 3
+static __dpct_inline__ sycl::half pq2_0m_value(const block_pq2_0m * bx, const int64_t j) {
+    const int q = (bx->qs[j / 4] >> (2 * (j % 4))) & 3;
+#ifdef GGML_SYCL_F16
+    return (sycl::half) q * bx->d + bx->m;
+#else
+    return (float) q * (float) bx->d + (float) bx->m;
+#endif
+}
+
+// 8 consecutive PQ2_0M elements starting at j0 (j0 % 8 == 0 -> 2 whole qs bytes)
+static __dpct_inline__ sycl::vec<sycl::half, 8> pq2_0m_vec8(const block_pq2_0m * bx, const int64_t j0) {
+    const uint8_t b0 = bx->qs[(j0 / 4) + 0];
+    const uint8_t b1 = bx->qs[(j0 / 4) + 1];
+    sycl::vec<sycl::half, 8> v;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int q = ((k < 4 ? b0 : b1) >> (2 * (k & 3))) & 3;
+#ifdef GGML_SYCL_F16
+        v[k] = (sycl::half) q * bx->d + bx->m;
+#else
+        v[k] = (float) q * (float) bx->d + (float) bx->m;
+#endif
+    }
+    return v;
+}
+
+// y[j] of one Q4_0 block: elems 0..15 = low nibbles of qs[0..15], 16..31 = high
+static __dpct_inline__ sycl::half q4_0_value(const block_q4_0 * bx, const int64_t j) {
+    const int b = bx->qs[j & 15];
+    const int q = j >= 16 ? (b >> 4) : (b & 0x0F);
+#ifdef GGML_SYCL_F16
+    return (sycl::half) (q - 8) * bx->d;
+#else
+    return (float) (q - 8) * (float) bx->d;
+#endif
+}
+
+// 8 consecutive Q4_0 elements starting at j0 (j0 % 8 == 0)
+static __dpct_inline__ sycl::vec<sycl::half, 8> q4_0_vec8(const block_q4_0 * bx, const int64_t j0) {
+    const int64_t qs0 = j0 & 15;       // first qs byte of the group (0 or 8)
+    const bool    hi  = j0 >= 16;      // elements 16..31 live in the high nibbles
+    sycl::vec<sycl::half, 8> v;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int b = bx->qs[qs0 + k];
+        const int q = hi ? (b >> 4) : (b & 0x0F);
+#ifdef GGML_SYCL_F16
+        v[k] = (sycl::half) (q - 8) * bx->d;
+#else
+        v[k] = (float) (q - 8) * (float) bx->d;
+#endif
+    }
+    return v;
+}
+
+// 16-byte store is only legal when both the length and the pointer align
+static __dpct_inline__ bool can_store_vec8(const int64_t i0, const int64_t ne0, const void * dst) {
+    return i0 + 8 <= ne0 && ((reinterpret_cast<uintptr_t>(dst)) & (8 * sizeof(sycl::half) - 1)) == 0;
+}
+
+// Non-contiguous PQ2_0M -> fp16: 8 consecutive elements (2 qs bytes) per work-item.
+static void dequantize_pq2_0m_nc_sycl(const void *    vx,
+                                      sycl::half *    y,
+                                      const int64_t   ne00,
+                                      const int64_t   ne01,
+                                      const int64_t   ne02,
+                                      const int64_t   ne03,
+                                      const int64_t   s01,
+                                      const int64_t   s02,
+                                      const int64_t   s03,
+                                      dpct::queue_ptr stream) {
+    constexpr int64_t   elems = 8;
+    const nc_vec_config cfg   = nc_vec_config_for<elems>(ne00, ne01);
+    const sycl::range<3> local(1, cfg.rpg, cfg.lpr);
+
+    dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
+    stream->parallel_for(
+        sycl::nd_range<3>(sycl::range<3>(ne02 * ne03, (ne01 + cfg.rpg - 1) / cfg.rpg, cfg.n_chunk) * local, local),
+        [=](sycl::nd_item<3> item_ct1) {
+            const int64_t i02 = item_ct1.get_group(0) % ne02;
+            const int64_t i03 = item_ct1.get_group(0) / ne02;
+            const int64_t i01 = item_ct1.get_group(1) * cfg.rpg + item_ct1.get_local_id(1);
+            const int64_t i00 = (item_ct1.get_group(2) * cfg.lpr + item_ct1.get_local_id(2)) * elems;
+
+            if (i01 >= ne01 || i00 >= ne00) {
+                return;
+            }
+
+            // s01/s02/s03 are in block units, exactly as dequantize_block_nc reads them
+            const char * src = (const char *) vx +
+                (i03 * s03 + i02 * s02 + i01 * s01) * (int64_t) sizeof(block_pq2_0m);
+            sycl::half * dst = y + ((i03 * ne02 + i02) * ne01 + i01) * ne00 + i00;
+
+            if (can_store_vec8(i00, ne00, dst)) {
+                const block_pq2_0m * bx = (const block_pq2_0m *) (src + (i00 / QK_PQ2_0) * (int64_t) sizeof(block_pq2_0m));
+                *reinterpret_cast<sycl::vec<sycl::half, 8> *>(dst) = pq2_0m_vec8(bx, i00 % QK_PQ2_0);
+            } else {
+                const int64_t iend = ne00 < i00 + elems ? ne00 : i00 + elems;
+                for (int64_t j = i00; j < iend; ++j) {
+                    const block_pq2_0m * bx = (const block_pq2_0m *) (src + (j / QK_PQ2_0) * (int64_t) sizeof(block_pq2_0m));
+                    dst[j - i00] = pq2_0m_value(bx, j % QK_PQ2_0);
+                }
+            }
+        });
+}
+
+// Non-contiguous Q4_0 -> fp16: 8 consecutive elements per work-item, 4 work-items
+// per 32-element block (split-half nibble layout).
+static void dequantize_q4_0_nc_sycl(const void *    vx,
+                                    sycl::half *    y,
+                                    const int64_t   ne00,
+                                    const int64_t   ne01,
+                                    const int64_t   ne02,
+                                    const int64_t   ne03,
+                                    const int64_t   s01,
+                                    const int64_t   s02,
+                                    const int64_t   s03,
+                                    dpct::queue_ptr stream) {
+    constexpr int64_t   elems = 8;
+    const nc_vec_config cfg   = nc_vec_config_for<elems>(ne00, ne01);
+    const sycl::range<3> local(1, cfg.rpg, cfg.lpr);
+
+    dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
+    stream->parallel_for(
+        sycl::nd_range<3>(sycl::range<3>(ne02 * ne03, (ne01 + cfg.rpg - 1) / cfg.rpg, cfg.n_chunk) * local, local),
+        [=](sycl::nd_item<3> item_ct1) {
+            const int64_t i02 = item_ct1.get_group(0) % ne02;
+            const int64_t i03 = item_ct1.get_group(0) / ne02;
+            const int64_t i01 = item_ct1.get_group(1) * cfg.rpg + item_ct1.get_local_id(1);
+            const int64_t i00 = (item_ct1.get_group(2) * cfg.lpr + item_ct1.get_local_id(2)) * elems;
+
+            if (i01 >= ne01 || i00 >= ne00) {
+                return;
+            }
+
+            // s01/s02/s03 are in block units, exactly as dequantize_block_nc reads them
+            const char * src = (const char *) vx +
+                (i03 * s03 + i02 * s02 + i01 * s01) * (int64_t) sizeof(block_q4_0);
+            sycl::half * dst = y + ((i03 * ne02 + i02) * ne01 + i01) * ne00 + i00;
+
+            if (can_store_vec8(i00, ne00, dst)) {
+                const block_q4_0 * bx = (const block_q4_0 *) (src + (i00 / QK4_0) * (int64_t) sizeof(block_q4_0));
+                *reinterpret_cast<sycl::vec<sycl::half, 8> *>(dst) = q4_0_vec8(bx, i00 % QK4_0);
+            } else {
+                const int64_t iend = ne00 < i00 + elems ? ne00 : i00 + elems;
+                for (int64_t j = i00; j < iend; ++j) {
+                    const block_q4_0 * bx = (const block_q4_0 *) (src + (j / QK4_0) * (int64_t) sizeof(block_q4_0));
+                    dst[j - i00] = q4_0_value(bx, j % QK4_0);
+                }
+            }
+        });
+}
+
+// Contiguous PQ2_0M -> fp16 row dequant (ggml_get_to_fp16_sycl): 8 consecutive
+// elements (2 qs bytes) per work-item, one 16-byte store, 256 work-items/group.
+static void dequantize_row_pq2_0m_f16_sycl(const void * vx, sycl::half * y, const int64_t k,
+                                           dpct::queue_ptr stream) {
+    constexpr int64_t elems = 8;
+    constexpr int64_t wg    = SYCL_DEQUANTIZE_BLOCK_SIZE;
+    const int64_t     n_groups = (k + elems * wg - 1) / (elems * wg);
+
+    dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
+    stream->parallel_for(
+        sycl::nd_range<3>(sycl::range<3>(1, 1, n_groups) * sycl::range<3>(1, 1, wg), sycl::range<3>(1, 1, wg)),
+        [=](sycl::nd_item<3> item_ct1) {
+            const int64_t i00 = ((int64_t) item_ct1.get_group(2) * wg + item_ct1.get_local_id(2)) * elems;
+
+            if (i00 >= k) {
+                return;
+            }
+
+            if (can_store_vec8(i00, k, y + i00)) {
+                const block_pq2_0m * bx = (const block_pq2_0m *) vx + i00 / QK_PQ2_0;
+                *reinterpret_cast<sycl::vec<sycl::half, 8> *>(y + i00) = pq2_0m_vec8(bx, i00 % QK_PQ2_0);
+            } else {
+                const int64_t iend = k < i00 + elems ? k : i00 + elems;
+                for (int64_t j = i00; j < iend; ++j) {
+                    const block_pq2_0m * bx = (const block_pq2_0m *) vx + j / QK_PQ2_0;
+                    y[j] = pq2_0m_value(bx, j % QK_PQ2_0);
+                }
+            }
+        });
+}
+
 template <typename src_t, typename dst_t>
 static void convert_unary_nc(const void * __restrict__ vx, dst_t * __restrict__ y, const int64_t ne00, const int64_t ne01,
                           const int64_t ne02, const int64_t s01, const int64_t s02, const int64_t s03,
@@ -711,6 +937,10 @@ static to_t_sycl_t<dst_t> ggml_get_dequant_sycl(ggml_type type, ggml_tensor * ds
             }
             return dequantize_block_sycl<QK_PQ2_0, QR_PQ2_0, dequantize_pq2_0, dst_t>;
         case GGML_TYPE_PQ2_0M:
+            if constexpr (std::is_same_v<dst_t, sycl::half>) {
+                // vectorized: 8 consecutive elements per work-item, one 16-byte store
+                return dequantize_row_pq2_0m_f16_sycl;
+            }
             return dequantize_block_sycl<QK_PQ2_0, QR_PQ2_0, dequantize_pq2_0m, dst_t>;
         case GGML_TYPE_Q4_0:
             if (is_reordered_src0(dst)) {
@@ -858,9 +1088,9 @@ to_fp16_nc_sycl_t ggml_get_to_fp16_nc_sycl(ggml_type type) {
         case GGML_TYPE_PQ2_0:
             return dequantize_block_nc_sycl<QK_PQ2_0, QR_PQ2_0, dequantize_pq2_0>;
         case GGML_TYPE_PQ2_0M:
-            return dequantize_block_nc_sycl<QK_PQ2_0, QR_PQ2_0, dequantize_pq2_0m>;
+            return dequantize_pq2_0m_nc_sycl;
         case GGML_TYPE_Q4_0:
-            return dequantize_block_nc_sycl<QK4_0, QR4_0, dequantize_q4_0>;
+            return dequantize_q4_0_nc_sycl;
         case GGML_TYPE_Q4_1:
             return dequantize_block_nc_sycl<QK4_1, QR4_1, dequantize_q4_1>;
         case GGML_TYPE_Q5_0:
