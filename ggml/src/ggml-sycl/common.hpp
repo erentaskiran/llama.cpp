@@ -33,14 +33,14 @@
 
 namespace syclexp = sycl::ext::oneapi::experimental;
 
-#if defined(__INTEL_LLVM_COMPILER) && __has_include(<sycl/ext/oneapi/bfloat16.hpp>)
+#if (defined(__INTEL_LLVM_COMPILER) || defined(__SYCL_COMPILER_VERSION)) && __has_include(<sycl/ext/oneapi/bfloat16.hpp>)
     #include <sycl/ext/oneapi/bfloat16.hpp>
     #ifndef GGML_SYCL_HAS_BF16
         #define GGML_SYCL_HAS_BF16
     #endif
 #endif
 
-#if defined(__INTEL_LLVM_COMPILER)
+#if (defined(__INTEL_LLVM_COMPILER) || defined(__SYCL_COMPILER_VERSION)) && __has_include(<sycl/ext/intel/esimd.hpp>)
     #define GGML_SYCL_DMMV_HAS_ESIMD
 #endif
 
@@ -236,9 +236,9 @@ typedef sycl::float2 dfloat2;
 
 #define MMVQ_MAX_BATCH_SIZE  8
 
-#if defined(__INTEL_LLVM_COMPILER) && __has_include(<sycl/ext/intel/esimd/xmx/dpas.hpp>)
+#if (defined(__INTEL_LLVM_COMPILER) || defined(__SYCL_COMPILER_VERSION)) && __has_include(<sycl/ext/intel/esimd/xmx/dpas.hpp>)
 #    define GGML_SYCL_MMVQ_HAS_XMX
-#endif // __INTEL_LLVM_COMPILER
+#endif // __INTEL_LLVM_COMPILER || __SYCL_COMPILER_VERSION
 
 // default of the most columns the XMX mul_mat_vec_q handles (GGML_SYCL_XMX_MAX_COLS), wider batches use other kernels
 #define GGML_SYCL_XMX_MAX_COLS_DEFAULT 80

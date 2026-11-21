@@ -3,7 +3,7 @@
 #include "dequantize.hpp"
 #include "presets.hpp"
 
-#if defined(__INTEL_LLVM_COMPILER)
+#if (defined(__INTEL_LLVM_COMPILER) || defined(__SYCL_COMPILER_VERSION)) && __has_include(<sycl/ext/intel/esimd.hpp>)
     #if __has_include(<sycl/ext/oneapi/bfloat16.hpp>)
         #include <sycl/ext/oneapi/bfloat16.hpp>
         #define GGML_SYCL_DMMV_HAS_BF16

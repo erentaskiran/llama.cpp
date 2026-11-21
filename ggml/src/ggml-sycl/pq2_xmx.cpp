@@ -2,7 +2,7 @@
 #include "dequantize.hpp"
 
 // GGML_SYCL_NO_PQ2_XMX: an AOT build for a device without 16-wide DPAS, which cannot compile these kernels
-#if defined(__INTEL_LLVM_COMPILER) && !defined(GGML_SYCL_NO_PQ2_XMX)
+#if (defined(__INTEL_LLVM_COMPILER) || defined(__SYCL_COMPILER_VERSION)) && !defined(GGML_SYCL_NO_PQ2_XMX)
 #include <sycl/ext/intel/esimd.hpp>
 
 namespace {
