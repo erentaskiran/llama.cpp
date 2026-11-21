@@ -4,6 +4,7 @@
 #include <cstring>
 #include <string>
 #include <optional>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -13,6 +14,16 @@
 
 // set minimum query length to treat as prefill (32)
 #define GGML_SYCL_FA_ONEDNN_MIN_Q 32
+
+// Default KV-length ceiling for a *quantized* KV cache (GGML_SYCL_FA_ONEDNN_MAX_KV_QUANT).
+// A quantized cache has to be staged as a dense F16 copy of K and V for the graph; at 128K-256K
+// those two copies are several hundred MiB each and the allocation OOMs a 12 GiB card. Past the
+// cap oneDNN declines and prefill takes the bounded-chunk MKL-FA path (32 MiB scratch) instead.
+// 0 = unlimited, negative = never stage a quantized cache through oneDNN.
+static int ggml_sycl_fa_onednn_max_kv_quant() {
+    static const int cap = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN_MAX_KV_QUANT", 65536);
+    return cap;
+}
 
 bool ggml_sycl_fattn_onednn_binds_kv(const ggml_tensor * K, const ggml_tensor * V) {
     if (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) {
@@ -55,19 +66,30 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use
 
     // F16 KV: native SDPA at any KV length.
     // Non-F16: dequant to F16 then SDPA at prefill lengths. Only the
-    // standard quantized KV cache types (Q4_0-Q8_0) and F32 are accepted
-    // because their to_fp16_sycl conversion is verified. BF16 and IQ*
+    // standard quantized KV cache types (Q4_0-Q8_0, plus the 2-bit PQ2_0M
+    // cache type) and F32 are accepted because their to_fp16_sycl
+    // conversion is verified. BF16 and IQ*
     // are excluded: BF16 needs a strided conversion kernel that does not
     // exist yet; IQ types are model-weight-only quants with no dequant
     // registration and are never used as KV caches.
     if (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) {
         auto kt = K->type, vt = V->type;
         bool k_ok = kt == GGML_TYPE_F32 || kt == GGML_TYPE_Q4_0 || kt == GGML_TYPE_Q4_1 ||
-                    kt == GGML_TYPE_Q5_0 || kt == GGML_TYPE_Q5_1 || kt == GGML_TYPE_Q8_0;
+                    kt == GGML_TYPE_Q5_0 || kt == GGML_TYPE_Q5_1 || kt == GGML_TYPE_Q8_0 ||
+                    kt == GGML_TYPE_PQ2_0M;
         bool v_ok = vt == GGML_TYPE_F32 || vt == GGML_TYPE_Q4_0 || vt == GGML_TYPE_Q4_1 ||
-                    vt == GGML_TYPE_Q5_0 || vt == GGML_TYPE_Q5_1 || vt == GGML_TYPE_Q8_0;
+                    vt == GGML_TYPE_Q5_0 || vt == GGML_TYPE_Q5_1 || vt == GGML_TYPE_Q8_0 ||
+                    vt == GGML_TYPE_PQ2_0M;
         if (!k_ok || !v_ok) {
             return false;
+        }
+        // VRAM guard for the staged F16 copy of a quantized cache. Only when the user set no
+        // explicit KV ceiling: an explicit GGML_SYCL_FA_ONEDNN_MAX_KV always wins.
+        if (g_ggml_sycl_fa_onednn_max_kv == 0) {
+            const int quant_cap = ggml_sycl_fa_onednn_max_kv_quant();
+            if (quant_cap < 0 || (quant_cap > 0 && K->ne[1] > (int64_t) quant_cap)) {
+                return false;
+            }
         }
         if (use_shape_limit && (Q->ne[1] < 32 || K->ne[1] < 1024)) {
             return false;
@@ -135,12 +157,50 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use
 using namespace dnnl;
 using namespace dnnl::graph;
 
+// Vectorized staging/permute path (GGML_SYCL_SDPA_VEC, default on; 0 disables). Both kernels move
+// head_dim-sized rows, so 8 lanes per work-item cover 16 bytes of halves -- the GPU's natural access
+// width -- and cut the number of work-items by 8. Anything that is not a multiple of 8 with
+// 16-byte-aligned pointers and row strides stays on the scalar kernel below.
+static bool ggml_sycl_sdpa_vec() {
+    static const bool vec = ggml_sycl_get_env("GGML_SYCL_SDPA_VEC", 1) != 0;
+    return vec;
+}
+
+static inline bool ggml_sycl_is_aligned16(const void * p) {
+    return ((uintptr_t) p) % 16 == 0;
+}
+
 // strided src (f16 or f32) -> contiguous f16 [ne0,ne1,ne2,ne3] (ne0 innermost). nb* are BYTE strides.
 template <typename src_t>
 static void cont_to_f16_sycl(const char * src, sycl::half * dst,
         int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3,
         size_t nb1, size_t nb2, size_t nb3, dpct::queue_ptr stream) {
     const int64_t n = ne0 * ne1 * ne2 * ne3;
+    if (ggml_sycl_sdpa_vec() && ne0 % 8 == 0 && ggml_sycl_is_aligned16(src) &&
+        ggml_sycl_is_aligned16(dst) && nb1 % 16 == 0 && nb2 % 16 == 0 && nb3 % 16 == 0) {
+        // 8 halves out is one 16-byte store; an f16 row is the same 16-byte load, an f32 row is two.
+        stream->parallel_for(sycl::range<1>(n / 8), [=](sycl::id<1> ix) {
+            const int64_t gid = ix[0] * 8;
+            int64_t       i   = gid;
+            const int64_t i0 = i % ne0; i /= ne0;
+            const int64_t i1 = i % ne1; i /= ne1;
+            const int64_t i2 = i % ne2; const int64_t i3 = i / ne2;
+            const src_t * p = (const src_t *) (src + i1 * nb1 + i2 * nb2 + i3 * nb3) + i0;
+            sycl::vec<sycl::half, 8> v;
+            if constexpr (std::is_same_v<src_t, sycl::half>) {
+                v = *(const sycl::vec<sycl::half, 8> *) p;
+            } else {
+                const sycl::float4 a = *(const sycl::float4 *) p;
+                const sycl::float4 b = *(const sycl::float4 *) (p + 4);
+                for (int k = 0; k < 4; ++k) {
+                    v[k]     = (sycl::half) a[k];
+                    v[k + 4] = (sycl::half) b[k];
+                }
+            }
+            *(sycl::vec<sycl::half, 8> *) (dst + gid) = v;
+        });
+        return;
+    }
     stream->parallel_for(sycl::range<1>(n), [=](sycl::id<1> ix) {
         const int64_t gid = ix[0];
         int64_t       i   = gid;
@@ -156,6 +216,21 @@ static void cont_to_f16_sycl(const char * src, sycl::half * dst,
 static void permute_sdpa_out_sycl(const sycl::half * out, float * dst,
         int64_t mb, int64_t H, int64_t q, int64_t d, dpct::queue_ptr stream) {
     const int64_t n = mb * H * q * d;
+    if (ggml_sycl_sdpa_vec() && d % 8 == 0 && ggml_sycl_is_aligned16(out) && ggml_sycl_is_aligned16(dst)) {
+        stream->parallel_for(sycl::range<1>(n / 8), [=](sycl::id<1> ix) {
+            const int64_t gid = ix[0] * 8;
+            int64_t       i   = gid;
+            const int64_t e = i % d; i /= d;
+            const int64_t t = i % q; i /= q;
+            const int64_t h = i % H; const int64_t b = i / H;
+            const sycl::vec<sycl::half, 8> v = *(const sycl::vec<sycl::half, 8> *) (out + gid);
+            float * o = dst + e + h * d + t * d * H + b * d * H * q;
+            // one 16-byte f16 load, two 16-byte f32 stores
+            *(sycl::float4 *) o       = sycl::float4((float) v[0], (float) v[1], (float) v[2], (float) v[3]);
+            *(sycl::float4 *) (o + 4) = sycl::float4((float) v[4], (float) v[5], (float) v[6], (float) v[7]);
+        });
+        return;
+    }
     stream->parallel_for(sycl::range<1>(n), [=](sycl::id<1> ix) {
         const int64_t gid = ix[0];
         int64_t       i   = gid;
