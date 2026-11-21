@@ -1104,6 +1104,335 @@ static void fattn_dec_q4_0_dpas(const char * Q, const char * K, const char * V, 
     });
 }
 
+// ARC-LAB 2-bit KV cache variant (GGML_TYPE_PQ2_0M): the same DPAS kernel shape as fattn_dec_q4_0_dpas, but a K / V row at
+// D 256 is 72 bytes (two 128-element blocks of 2-bit codes, y = m + q * d) instead of 144, so a tile of 256 keys reads half
+// the KV bandwidth that q4_0 does.
+//   Q.K: s8 x s4 DPAS over 8 windows of 32 elements. pq2_0m packs four consecutive elements per qs byte (q4_0 packs dims
+//        (i, i + 16)), so each pair of raw dwords is unpacked into 4 s4 dwords whose byte l holds (q[l], q[l + 16]) -- the
+//        pairing sQ8 already has -- and the codes 0..3 are valid signed int4 values (no q4_0 +8 bias XOR). Q's per-window
+//        int8 scale is the q4_0 one; a block's offset m (added to every dequantized key element) enters once per 128
+//        elements as m * (exact float sum of the scaled Q block, sQsum).
+//   P.V: f16 DPAS as in the q4_0 kernel, but subgroup w owns the 16 dims of one qs dword, so a key costs 2 dwords (scale and
+//        offset, then all 16 codes) instead of 5.
+// K_IS_PQ2 = false is the asymmetric cache (q4_0 K, pq2_0m V): the Q.K phase is then the q4_0 one, P.V stays pq2_0m.
+template <int D, int G, int NQ, int KG, int TC, int BL, bool K_IS_PQ2>
+static void fattn_dec_pq2_0m_dpas(const char * Q, const char * K, const char * V, const char * mask, float * dst,
+                                 float * parts, sycl::float2 * meta, float scale, int ne01, int ne02, int ne11,
+                                 int nkvh, int ne03, int64_t nb01, int64_t nb02, int64_t nb03, int64_t nb11,
+                                 int64_t nb12, int64_t nb13, int64_t nb21, int64_t nb22, int64_t nb23, int64_t nb31,
+                                 int64_t nb33, int ne33, int nsplit, int chunk, dpct::queue_ptr stream) {
+    constexpr int R    = G * NQ;             // query rows per KV head and token chunk
+    constexpr int RT   = (R + 7) / 8;        // 8-row DPAS tiles
+    constexpr int RP   = RT * 8;
+    constexpr int TK   = 16 * KG;            // keys per tile (KG groups of 16, one key per lane)
+    constexpr int NB   = D / QK4_0;          // 32-element Q.K windows per row (8 at D 256)
+    constexpr int NBQ  = D / QK_PQ2_0;       // pq2_0m blocks per row (2 at D 256)
+    constexpr int NSG  = DEC_WG / 16;        // 16 subgroups
+    constexpr int NCH  = (RT + TC - 1) / TC; // row-tile chunks per key group in the Q.K phase
+    constexpr int DPS  = D / NSG;            // head dims per subgroup in P.V (16)
+    constexpr int XT   = DPS / 8;            // 8-dim output tiles per subgroup
+    constexpr int R16  = (R + 15) / 16 * 16; // P.V computes O^T = V^T P^T: rows are the 16-wide N side
+    constexpr int RT16 = R16 / 16;
+    constexpr int PS   = TK + 16;            // f16 row stride of P ([row][key]); 32-byte aligned rows, fewer bank conflicts
+    constexpr int BW   = (int) sizeof(block_pq2_0m) / 4;  // 9 dwords per block: d, m, then 8 dwords of 2-bit codes
+    static_assert(D == 256 && DPS == QK_PQ2_0 / 8, "the pq2_0m P.V phase maps one qs dword of codes per subgroup");
+    static_assert(sizeof(block_pq2_0m) % 4 == 0 && (int) sizeof(block_pq2_0m) == 4 * BW, "pq2_0m rows are dword multiples");
+    const int nqc = (ne01 + NQ - 1) / NQ;    // token chunks
+
+    stream->submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<dp_short8, 1> sQ8(sycl::range<1>(RT * NB * 16), cgh);   // [tile][window][lane] -> 8 rows
+        sycl::local_accessor<dp_float8, 1> sDQ(sycl::range<1>(RT * NB), cgh);       // [tile][window] -> 8 rows
+        sycl::local_accessor<dp_float8, 1> sQsum(sycl::range<1>(K_IS_PQ2 ? RT * NBQ : 1), cgh);  // [tile][block] -> 8 rows
+        sycl::local_accessor<float, 1>     sS(sycl::range<1>(RP * TK), cgh);        // [row][key]
+        sycl::local_accessor<dp_int8, 1>   sP(sycl::range<1>(R16 * PS / 16), cgh);   // P f16 [row][key], rows of PS halves
+        sycl::local_accessor<float, 1>     sM(sycl::range<1>(R16), cgh);
+        sycl::local_accessor<float, 1>     sL(sycl::range<1>(R16), cgh);
+        sycl::local_accessor<float, 1>     sA(sycl::range<1>(R16), cgh);
+        const sycl::nd_range<3> ndr(sycl::range<3>((size_t) ne03 * nqc, nkvh, (size_t) nsplit * DEC_WG), sycl::range<3>(1, 1, DEC_WG));
+        auto kern = [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(16)]] {
+                const int tid   = it.get_local_id(2);
+                const int split = it.get_group(2);
+                const int kvh   = it.get_group(1);
+                const int seq   = it.get_group(0) / nqc;
+                const int c0    = (it.get_group(0) % nqc) * NQ;   // first query token of this chunk
+                auto      sg    = it.get_sub_group();
+                const int w     = tid / 16;
+                const int lane  = tid % 16;
+                short *   sQs   = (short *) &sQ8[0];
+                short *   sPs   = (short *) &sP[0];
+
+                // Q -> int8 per (row, window), RNE, in the q4_0 pairing (lane l's short = dims l and l + 16); padded rows /
+                // tokens past ne01 are zero
+                for (int e = tid; e < RP * NB; e += DEC_WG) {
+                    const int r = e / NB, b = e % NB, c = c0 + r / G, g = r % G;
+                    float     x[QK4_0];
+                    float     amax = 0.0f;
+                    const bool real = r < R && c < ne01;
+                    const float * qr = (const float *) (Q + seq * nb03 + (int64_t) c * nb01 + (int64_t) (kvh * G + g) * nb02) + b * QK4_0;
+#pragma unroll
+                    for (int i = 0; i < QK4_0; ++i) {
+                        x[i] = real ? qr[i] * scale : 0.0f;
+                        amax = sycl::fmax(amax, sycl::fabs(x[i]));
+                    }
+                    const float dq = amax / 127.0f;
+                    const float iq = amax > 0.0f ? 127.0f / amax : 0.0f;
+                    const int t = r / 8, m = r % 8;
+                    ((float *) &sDQ[0])[(t * NB + b) * 8 + m] = dq;
+#pragma unroll
+                    for (int l = 0; l < 16; ++l) {
+                        const int lo = (int) sycl::rint(x[l] * iq), hi = (int) sycl::rint(x[l + 16] * iq);
+                        sQs[((t * NB + b) * 16 + l) * 8 + m] = (short) ((lo & 0xFF) | ((hi & 0xFF) << 8));
+                    }
+                }
+                if constexpr (K_IS_PQ2) {
+                    // the exact float sum of each scaled 128-element query block: the pq2_0m offset m multiplies it as a whole
+                    for (int e = tid; e < RP * NBQ; e += DEC_WG) {
+                        const int r = e / NBQ, b = e % NBQ, c = c0 + r / G, g = r % G;
+                        float     sum = 0.0f;
+                        if (r < R && c < ne01) {
+                            const float * qr = (const float *) (Q + seq * nb03 + (int64_t) c * nb01 + (int64_t) (kvh * G + g) * nb02) + b * QK_PQ2_0;
+                            for (int i = 0; i < QK_PQ2_0; ++i) {
+                                sum += qr[i] * scale;
+                            }
+                        }
+                        ((float *) &sQsum[0])[((r / 8) * NBQ + b) * 8 + r % 8] = sum;
+                    }
+                }
+                for (int e = tid; e < R16 * PS; e += DEC_WG) {
+                    sPs[e] = 0;  // padded rows keep P = 0
+                }
+                if (tid < R16) {
+                    sM[tid] = DEC_MINF;
+                    sL[tid] = 0.0f;
+                    sA[tid] = 1.0f;
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+
+                const int k_begin = split * chunk;
+                const int k_end   = sycl::min(k_begin + chunk, ne11);
+                const char * Kh = K + seq * nb13 + kvh * nb12;
+                const char * Vh = V + seq * nb23 + kvh * nb22;
+                const sycl::half * mrow = mask ? (const sycl::half *) (mask + (seq % ne33) * nb33) : nullptr;
+
+                // O^T accumulators: subgroup w owns head dims DPS w .. +DPS-1 (XT 8-dim tiles), lane = query row
+                dp_float8 o[RT16][XT];
+#pragma unroll
+                for (int t = 0; t < RT16; ++t) {
+#pragma unroll
+                    for (int x = 0; x < XT; ++x) {
+                        o[t][x] = 0.0f;
+                    }
+                }
+                // those dims are the 16 codes of qs dword ws of pq2_0m block vb (dims 128 vb + 16 ws .. + 15)
+                const int vb = (DPS * w) / QK_PQ2_0, ws = ((DPS * w) % QK_PQ2_0) / 16;
+
+                for (int t0 = k_begin; t0 < k_end; t0 += TK) {
+                    // ---- S = Q K^T: job = (key group, chunk of TC row tiles)
+                    for (int job = w; job < KG * NCH; job += NSG) {
+                        const int  kg = job % KG, ch = job / KG;
+                        const int  j  = t0 + kg * 16 + lane;
+                        const bool jv = j < k_end;
+                        const uint32_t * kr = (const uint32_t *) (Kh + (int64_t) (jv ? j : k_begin) * nb11);
+                        dp_float8 s[TC];
+#pragma unroll
+                        for (int tt = 0; tt < TC; ++tt) {
+                            s[tt] = 0.0f;
+                        }
+                        if constexpr (K_IS_PQ2) {
+#pragma unroll
+                            for (int b = 0; b < NBQ; ++b) {
+                                // block b = dwords 9 b .. 9 b + 8: fp16 offset m in the high half of the first, then 128 codes
+                                const uint32_t hwp = kr[b * BW];
+                                const float    dk  = static_cast<float>(sycl::bit_cast<sycl::half>((uint16_t) (hwp & 0xFFFFu)));
+                                const float    mk  = static_cast<float>(sycl::bit_cast<sycl::half>((uint16_t) (hwp >> 16)));
+#pragma unroll
+                                for (int sb = 0; sb < 4; ++sb) {  // 32-element DPAS windows
+                                    const uint32_t u0 = kr[b * BW + 1 + 2 * sb];  // dims  0 .. 15 of the window
+                                    const uint32_t u1 = kr[b * BW + 2 + 2 * sb];  // dims 16 .. 31 of the window
+                                    dp_int4 bv;
+#pragma unroll
+                                    for (int x = 0; x < 4; ++x) {
+                                        const uint32_t a = (u0 >> (8 * x)) & 0xFFu, c = (u1 >> (8 * x)) & 0xFFu;
+                                        uint32_t       d4 = 0;
+#pragma unroll
+                                        for (int l = 0; l < 4; ++l) {  // byte l of d4: low nibble dim 4 x + l, high nibble the same + 16
+                                            const uint32_t lo = (a >> (2 * l)) & 3u, hi = (c >> (2 * l)) & 3u;
+                                            d4 |= (lo | (hi << 4)) << (8 * l);
+                                        }
+                                        bv[x] = (int) d4;
+                                    }
+                                    const int sbx = b * 4 + sb;  // 32-element window index inside the row (matches sQ8 / sDQ)
+#pragma unroll
+                                    for (int tt = 0; tt < TC; ++tt) {
+                                        const int t = ch * TC + tt;
+                                        if (t < RT) {
+                                            const dp_int8   ia  = xe2dp::dpas_s4s8_r8(sQ8[(t * NB + sbx) * 16 + lane], bv);
+                                            const dp_float8 sc8 = sDQ[t * NB + sbx] * dk;  // one broadcast vector load per tile and block
+                                            s[tt] += __builtin_convertvector(ia, dp_float8) * sc8;
+                                        }
+                                    }
+                                }
+                                // every key element of the block carries the offset m: one multiply by the Q block sum
+#pragma unroll
+                                for (int tt = 0; tt < TC; ++tt) {
+                                    const int t = ch * TC + tt;
+                                    if (t < RT) {
+                                        s[tt] += mk * sQsum[t * NBQ + b];
+                                    }
+                                }
+                            }
+                        } else {
+#pragma unroll
+                            for (int b = 0; b < NB; ++b) {
+                                const int o0 = 18 * b;  // even b: dword aligned; odd b: 2 bytes in
+                                const int      wd = o0 / 4;
+                                const uint32_t k0 = kr[wd], k1 = kr[wd + 1], k2 = kr[wd + 2], k3 = kr[wd + 3], k4 = kr[wd + 4];
+                                uint32_t sc, q0, q1, q2, q3;
+                                if ((o0 & 3) == 0) {
+                                    sc = k0 & 0xFFFFu;
+                                    q0 = (k0 >> 16) | (k1 << 16);
+                                    q1 = (k1 >> 16) | (k2 << 16);
+                                    q2 = (k2 >> 16) | (k3 << 16);
+                                    q3 = (k3 >> 16) | (k4 << 16);
+                                } else {
+                                    sc = k0 >> 16;  // scale in the high half of k0
+                                    q0 = k1; q1 = k2; q2 = k3; q3 = k4;
+                                }
+                                const float   dk = static_cast<float>(sycl::bit_cast<sycl::half>((uint16_t) sc));
+                                const dp_int4 bv = { (int) (q0 ^ 0x88888888u), (int) (q1 ^ 0x88888888u),
+                                                     (int) (q2 ^ 0x88888888u), (int) (q3 ^ 0x88888888u) };
+#pragma unroll
+                                for (int tt = 0; tt < TC; ++tt) {
+                                    const int t = ch * TC + tt;
+                                    if (t < RT) {
+                                        const dp_int8    ia  = xe2dp::dpas_s4s8_r8(sQ8[(t * NB + b) * 16 + lane], bv);
+                                        const dp_float8 sc8 = sDQ[t * NB + b] * dk;
+                                        s[tt] += __builtin_convertvector(ia, dp_float8) * sc8;
+                                    }
+                                }
+                            }
+                        }
+#pragma unroll
+                        for (int tt = 0; tt < TC; ++tt) {
+                            const int t = ch * TC + tt;
+                            if (t < RT) {
+#pragma unroll
+                                for (int m = 0; m < 8; ++m) {
+                                    const int r = t * 8 + m, c = c0 + r / G;
+                                    if (r < R) {
+                                        const bool ok = jv && c < ne01;
+                                        const float mv = (ok && mrow) ? static_cast<float>(mrow[((int64_t) c * nb31) / (int64_t) sizeof(sycl::half) + j]) : 0.0f;
+                                        sS[r * TK + kg * 16 + lane] = ok ? s[tt][m] + mv : -INFINITY;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    it.barrier(sycl::access::fence_space::local_space);
+
+                    // ---- online softmax per row -> P (f16, DPAS A layout)
+                    for (int r = w; r < R; r += NSG) {
+                        float sv[KG];
+                        float mt = -INFINITY;
+#pragma unroll
+                        for (int i = 0; i < KG; ++i) {
+                            sv[i] = sS[r * TK + i * 16 + lane];
+                            mt    = sycl::fmax(mt, sv[i]);
+                        }
+                        mt = sycl::reduce_over_group(sg, mt, sycl::maximum<float>());
+                        const float m_old = sM[r];
+                        const float m_new = sycl::fmax(m_old, mt);
+                        float       lt    = 0.0f;
+#pragma unroll
+                        for (int i = 0; i < KG; ++i) {
+                            const float pv = sycl::native::exp(sv[i] - m_new);
+                            sPs[r * PS + i * 16 + lane] = (short) sycl::bit_cast<uint16_t>(sycl::half(pv));
+                            lt += pv;
+                        }
+                        lt = sycl::reduce_over_group(sg, lt, sycl::plus<float>());
+                        if (lane == 0) {
+                            const float a = sycl::native::exp(m_old - m_new);
+                            sA[r] = a;
+                            sL[r] = sL[r] * a + lt;
+                            sM[r] = m_new;
+                        }
+                    }
+                    it.barrier(sycl::access::fence_space::local_space);
+
+                    // ---- O^T = diag(alpha) O^T + V^T P^T: A = V^T (8 dims x 16 keys, lane = key), B = P^T (16 keys x 16 rows)
+#pragma unroll
+                    for (int t = 0; t < RT16; ++t) {
+                        const float a = sA[t * 16 + lane];
+#pragma unroll
+                        for (int x = 0; x < XT; ++x) {
+                            o[t][x] *= a;
+                        }
+                    }
+#pragma unroll 1
+                    for (int kg = 0; kg < KG; ++kg) {
+                        const int  j  = t0 + kg * 16 + lane;
+                        const bool jv = j < k_end;
+                        const uint32_t * vr = (const uint32_t *) (Vh + (int64_t) (jv ? j : k_begin) * nb21);
+                        // this subgroup's 16 dims: the block's fp16 scale and offset, then all 16 codes in one dword
+                        const uint32_t vh = vr[vb * BW];
+                        const uint32_t vq = vr[vb * BW + 1 + ws];
+                        const float    dv = static_cast<float>(sycl::bit_cast<sycl::half>((uint16_t) (vh & 0xFFFFu)));
+                        const float    mv = static_cast<float>(sycl::bit_cast<sycl::half>((uint16_t) (vh >> 16)));
+                        dp_short8 va[XT];
+#pragma unroll
+                        for (int x = 0; x < XT; ++x) {
+#pragma unroll
+                            for (int m = 0; m < 8; ++m) {
+                                const int     q = (vq >> (2 * (x * 8 + m))) & 3u;  // dim 16 ws + 8 x + m inside the block
+                                va[x][m] = jv ? (short) sycl::bit_cast<uint16_t>(sycl::half(mv + dv * (float) q)) : (short) 0;
+                            }
+                        }
+#pragma unroll
+                        for (int t = 0; t < RT16; ++t) {
+                            const dp_int8 pb = sP[((t * 16 + lane) * PS + kg * 16) / 16];
+#pragma unroll
+                            for (int x = 0; x < XT; ++x) {
+                                o[t][x] = xe2dp::dpas_hf_r8(va[x], pb, o[t][x]);
+                            }
+                        }
+                    }
+                    it.barrier(sycl::access::fence_space::local_space);
+                }
+
+                // write: lane = row r = 16 t + lane -> (token c, head kvh * G + g); dims 16 w + 8 x + m
+#pragma unroll
+                for (int t = 0; t < RT16; ++t) {
+                    const int r = t * 16 + lane, c = c0 + r / G;
+                    if (r < R && c < ne01) {
+                        const int64_t jdu = ((int64_t) seq * ne01 + c) * ne02 + kvh * G + r % G;
+                        const float   l   = sL[r];
+#pragma unroll
+                        for (int x = 0; x < XT; ++x) {
+#pragma unroll
+                            for (int m = 0; m < 8; ++m) {
+                                const int d = w * DPS + x * 8 + m;
+                                if (nsplit == 1) {
+                                    dst[jdu * D + d] = l > 0.0f ? o[t][x][m] / l : 0.0f;
+                                } else {
+                                    parts[(jdu * nsplit + split) * D + d] = o[t][x][m];
+                                }
+                            }
+                        }
+                    }
+                }
+                if (nsplit > 1 && tid < R && c0 + tid / G < ne01) {
+                    const int64_t jdu = ((int64_t) seq * ne01 + c0 + tid / G) * ne02 + kvh * G + tid % G;
+                    meta[jdu * nsplit + split] = sycl::float2(sM[tid], sL[tid]);
+                }
+            };
+        if constexpr ((BL & 2) != 0) {
+            cgh.parallel_for(ndr, fattn_dec_grf256<decltype(kern)>{ kern });
+        } else {
+            cgh.parallel_for(ndr, kern);
+        }
+    });
+}
+
 static int fattn_dec_dpas_maxq() {  // 0 = DPAS kernel off; else it serves 1 .. maxq query tokens
     static const bool ok = [] {
         // the kernel needs Xe2's 16-lane int8 x int4 DPAS; elsewhere fall back instead of failing at the first launch
@@ -1116,9 +1445,9 @@ static int fattn_dec_dpas_maxq() {  // 0 = DPAS kernel off; else it serves 1 .. 
         }
         return getenv("GGML_SYCL_FA_DEC_DPAS_ANYGPU") != nullptr || ggml_sycl_device_is_xe2();
     }();
-    // on by default on Xe3: Arc B390 q4_0 KV decode at 16K +4-6%, KLD vs the regular kernel within run-to-run error
-    const int v =
-        ok ? ggml_sycl_knob("GGML_SYCL_FA_DEC_DPAS", ggml_sycl_device_is_xe3(ggml_sycl_get_device()) ? 1 : 0) : 0;
+    // on by default wherever the DPAS kernel can run (Xe2 and newer: Arc B-series incl. B580, Lunar Lake, Panther Lake),
+    // GGML_SYCL_FA_DEC_DPAS=0 turns it off. (Was on by default on Xe3 only.)
+    const int v = ok ? ggml_sycl_knob("GGML_SYCL_FA_DEC_DPAS", 1) : 0;
     // =1 -> default cap 256: long n-gram verify batches stay on this kernel instead of oneDNN's f16 copy of the whole KV
     // cache (B580, per layer: 48K 64 tok 28.8 -> 4.9 ms, 115K 256 tok 253 -> 44 ms; KLD 0.01270 vs 0.01280, same within
     // error; whole model MTP 48K 73.2 -> 76.1 t/s, 115K 60.3 -> 65.1). =32 restores the old cap.
@@ -1139,10 +1468,21 @@ bool ggml_sycl_flash_attn_ext_dec_supported(const ggml_tensor * dst) {
     float max_bias = 0.0f, softcap = 0.0f;
     memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
     memcpy(&softcap,  (const float *) dst->op_params + 2, sizeof(float));
-    return K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0 && Q->type == GGML_TYPE_F32 &&
+    // ARC-LAB: a pq2_0m (2-bit) cache runs on the DPAS kernel only: K and V both pq2_0m, or a q4_0 K with a pq2_0m V.
+    const bool k_pq2  = K->type == GGML_TYPE_PQ2_0M, v_pq2 = V->type == GGML_TYPE_PQ2_0M;
+    const bool pq2    = k_pq2 || v_pq2;
+    const bool kv_ok  = (K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0) ||
+                        (maxq > 0 && v_pq2 && (k_pq2 || K->type == GGML_TYPE_Q4_0));
+    // 16-byte row alignment is what the q4_0 DPAS paths need (SLM staging copies 16-byte chunks, 2D block loads); pq2_0m rows
+    // are 72 bytes at D 256 (two 128-element blocks) and are read as 4-byte dwords, so the gate follows the tensor's type.
+    const bool k16    = K->type != GGML_TYPE_Q4_0 ||
+                        (K->nb[1] % 16 == 0 && K->nb[2] % 16 == 0 && K->nb[3] % 16 == 0 && ((uintptr_t) K->data) % 16 == 0);
+    const bool v16    = V->type != GGML_TYPE_Q4_0 ||
+                        (V->nb[1] % 16 == 0 && V->nb[2] % 16 == 0 && V->nb[3] % 16 == 0 && ((uintptr_t) V->data) % 16 == 0);
+    return kv_ok && Q->type == GGML_TYPE_F32 &&
            // Bonsai 2 27B (head 256, 6 query heads per KV head); with the DPAS kernel also Gemma 4's global layers (512, 16)
-           ((K->ne[0] == DEC_D && Q->ne[2] == 6 * K->ne[2]) || (maxq && K->ne[0] == 512 && Q->ne[2] == 16 * K->ne[2]) ||
-            (maxq && K->ne[0] == DEC_D && Q->ne[2] == 2 * K->ne[2])) &&  // Gemma 4 sliding layers (256, 2)
+           ((K->ne[0] == DEC_D && Q->ne[2] == 6 * K->ne[2]) || (!pq2 && maxq && K->ne[0] == 512 && Q->ne[2] == 16 * K->ne[2]) ||
+            (!pq2 && maxq && K->ne[0] == DEC_D && Q->ne[2] == 2 * K->ne[2])) &&  // Gemma 4 sliding layers (256, 2)
            V->ne[0] == K->ne[0] && Q->ne[0] == K->ne[0] && V->ne[2] == K->ne[2] &&
            Q->ne[1] >= 1 && Q->ne[1] <= (maxq ? maxq : 4) && Q->ne[3] == K->ne[3] && V->ne[3] == K->ne[3] &&  // 5-8: TILE is faster (v3<6,8> 1172-1240 vs 1049 us @16K)
            !sinks && max_bias == 0.0f && softcap == 0.0f &&
@@ -1151,7 +1491,7 @@ bool ggml_sycl_flash_attn_ext_dec_supported(const ggml_tensor * dst) {
            K->nb[1] % 4 == 0 && K->nb[2] % 4 == 0 && K->nb[3] % 4 == 0 && ((uintptr_t) K->data) % 4 == 0 &&
            V->nb[1] % 4 == 0 && V->nb[2] % 4 == 0 && V->nb[3] % 4 == 0 && ((uintptr_t) V->data) % 4 == 0 &&
            Q->nb[1] % 16 == 0 && Q->nb[2] % 16 == 0 && Q->nb[3] % 16 == 0 && ((uintptr_t) Q->data) % 16 == 0 &&
-           (!maxq || (K->nb[1] % 16 == 0 && K->nb[2] % 16 == 0 && K->nb[3] % 16 == 0 && ((uintptr_t) K->data) % 16 == 0));
+           (!maxq || (k16 && v16));
 }
 
 void ggml_sycl_flash_attn_ext_dec(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
@@ -1167,7 +1507,11 @@ void ggml_sycl_flash_attn_ext_dec(ggml_backend_sycl_context & ctx, ggml_tensor *
     const bool dpas = fattn_dec_dpas_maxq() > 0;
     const bool d512 = K->ne[0] == 512;  // Gemma 4 global layers: DPAS kernel only, token chunks of 2 (16 heads x 2 rows)
     const bool g2   = !d512 && Q->ne[2] == 2 * K->ne[2];  // Gemma 4 sliding layers: DPAS kernel only, token chunks of 8
-    const int nq   = d512 ? (ne01 <= 1 ? 1 : 2) : g2 ? (ne01 <= 1 ? 1 : 8) : ne01 <= 1 ? 1 : ne01 <= 2 ? 2 : ne01 <= 4 ? 4 : 8;
+    const bool pq2  = !d512 && (K->type == GGML_TYPE_PQ2_0M || V->type == GGML_TYPE_PQ2_0M);  // 2-bit cache: pq2_0m kernel
+    const int nq   = d512 ? (ne01 <= 1 ? 1 : 2)
+                   : g2 ? (ne01 <= 1 ? 1 : 8)
+                   : pq2 ? (ne01 <= 1 ? 1 : ne01 <= 2 ? 2 : ne01 <= 4 ? 4 : ne01 <= 5 ? 5 : 8)  // 5 = MTP verify batch
+                   : ne01 <= 1 ? 1 : ne01 <= 2 ? 2 : ne01 <= 4 ? 4 : 8;
     // keys per tile (must match the instantiations below); DPAS: 16 x KG
     // SLM-staged K/V tiles (128 keys) for single-token decode: 48K 432 -> 247 us with the split count below. For 2+ tokens
     // the extra SLM halves the work-groups per core and it loses (4 tok 48K 458 unstaged vs ~593 staged). GGML_SYCL_FA_DEC_STAGE=0 off.
@@ -1186,7 +1530,7 @@ void ggml_sycl_flash_attn_ext_dec(ggml_backend_sycl_context & ctx, ggml_tensor *
                (il ? (t->nb[2] % 4 == 0 && t->nb[2] * (t->ne[2] - 1) + (int64_t) (t->ne[0] / QK4_0) * 18 <= (int64_t) t->nb[1])
                    : t->nb[2] % 64 == 0);
     };
-    const bool b2d_shape = dpas && b2d_env && K->ne[0] == DEC_D && Q->ne[2] == 6 * K->ne[2];
+    const bool b2d_shape = dpas && b2d_env && !pq2 && K->ne[0] == DEC_D && Q->ne[2] == 6 * K->ne[2];
     const bool b2d = b2d_shape && b2d_fits(K) && b2d_fits(V);
     if (b2d_shape) {
         static bool logged_on = false, logged_off = false;
@@ -1200,7 +1544,8 @@ void ggml_sycl_flash_attn_ext_dec(ggml_backend_sycl_context & ctx, ggml_tensor *
     }
     const int  bl   = (b2d ? 1 : 0) | ((ggml_sycl_knob("GGML_SYCL_FA_DEC_GRF", 256) == 256 && nq >= 4) ? 2 : 0);
     const int nq5 = (dpas && !d512 && !g2 && ne01 == 5) ? nq5_env : 0;
-    const bool stage = dpas && stage_env && !d512 && !g2 && (nq == 1 || nq5 == 2) && !(b2d && b2d_env >= 2 && nq == 1);
+    // the SLM staging copies 16-byte chunks of a row, which a 72-byte pq2_0m row cannot do
+    const bool stage = dpas && stage_env && !d512 && !g2 && !pq2 && (nq == 1 || nq5 == 2) && !(b2d && b2d_env >= 2 && nq == 1);
     const int tk   = (d512 || g2) ? (nq == 1 ? 256 : 128)
                    : nq5 == 3 ? 256
                    : (stage || nq5) ? 128
@@ -1242,7 +1587,24 @@ void ggml_sycl_flash_attn_ext_dec(ggml_backend_sycl_context & ctx, ggml_tensor *
 #define FATTN_DEC_DPAS(NQ_, KG_, TC_) do { switch (bl) {                                                                   \
         case 3: FATTN_DEC_DPAS_BL(NQ_, KG_, TC_, 3); break; case 2: FATTN_DEC_DPAS_BL(NQ_, KG_, TC_, 2); break;            \
         case 1: FATTN_DEC_DPAS_BL(NQ_, KG_, TC_, 1); break; default: FATTN_DEC_DPAS_BL(NQ_, KG_, TC_, 0); break; } } while (0)
-    if (d512) {
+    // ARC-LAB pq2_0m cache: per-lane reads only (no SLM staging, no 2D block loads), so BL carries just the GRF choice
+#define FATTN_DEC_PQ2_T(NQ_, KG_, TC_, KP_, BLQ_) fattn_dec_pq2_0m_dpas<DEC_D, 6, NQ_, KG_, TC_, BLQ_, KP_>((const char *) Q->data, \
+        (const char *) K->data, (const char *) V->data, mdata, (float *) dst->data, parts.get(), meta.get(), scale, ne01,           \
+        (int) Q->ne[2], ne11, (int) K->ne[2], (int) Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3], K->nb[1], K->nb[2], K->nb[3],          \
+        V->nb[1], V->nb[2], V->nb[3], nb31, nb33, ne33, nsplit, chunk, stream)
+#define FATTN_DEC_PQ2_K(NQ_, KG_, TC_, KP_) do { switch (bl) {                                                              \
+        case 2: FATTN_DEC_PQ2_T(NQ_, KG_, TC_, KP_, 2); break; default: FATTN_DEC_PQ2_T(NQ_, KG_, TC_, KP_, 0); break; } } while (0)
+#define FATTN_DEC_PQ2(NQ_, KG_, TC_) do { if (K->type == GGML_TYPE_PQ2_0M) {                                              \
+        FATTN_DEC_PQ2_K(NQ_, KG_, TC_, true); } else { FATTN_DEC_PQ2_K(NQ_, KG_, TC_, false); } } while (0)
+    if (pq2) {
+        switch (nq) {
+            case 1: FATTN_DEC_PQ2(1, 16, 1); break;
+            case 2: FATTN_DEC_PQ2(2, 8, 1); break;
+            case 4: FATTN_DEC_PQ2(4, 16, 3); break;
+            case 5: FATTN_DEC_PQ2(5, 8, 2); break;   // MTP verify batch: 30 rows = 4 tiles, 8 key groups x 2
+            default: FATTN_DEC_PQ2(8, 8, 3); break;  // 48 rows = 6 tiles, 8 key groups x 2
+        }
+    } else if (d512) {
 #define FATTN_DEC_DPAS512(NQ_, KG_, TC_) fattn_dec_q4_0_dpas<512, 16, NQ_, KG_, TC_>((const char *) Q->data, (const char *) K->data, \
         (const char *) V->data, mdata, (float *) dst->data, parts.get(), meta.get(), scale, ne01, (int) Q->ne[2], ne11,             \
         (int) K->ne[2], (int) Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3], K->nb[1], K->nb[2], K->nb[3], V->nb[1], V->nb[2],            \
@@ -1291,6 +1653,9 @@ void ggml_sycl_flash_attn_ext_dec(ggml_backend_sycl_context & ctx, ggml_tensor *
     }
 #undef FATTN_DEC_DPAS
 #undef FATTN_DEC_DPAS_BL
+#undef FATTN_DEC_PQ2
+#undef FATTN_DEC_PQ2_K
+#undef FATTN_DEC_PQ2_T
 #define FATTN_DEC_CALL(NQ_) fattn_dec_q4_0<6, NQ_, (NQ_ == 4 ? 64 : 128), (NQ_ != 4)>(  /* PIPE: see v4 notes */(const char *) Q->data, (const char *) K->data, (const char *) V->data, \
         mdata, (float *) dst->data, parts.get(), meta.get(), scale, ne01, (int) Q->ne[2], ne11, (int) K->ne[2],           \
         (int) Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3], K->nb[1], K->nb[2], K->nb[3], V->nb[1], V->nb[2], V->nb[3], nb31,    \
