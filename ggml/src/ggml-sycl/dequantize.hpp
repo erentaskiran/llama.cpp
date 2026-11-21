@@ -209,6 +209,31 @@ static __dpct_inline__ void dequantize_pq2_0(const void * vx, const int64_t ib,
     v.y() = (c1 - 1) * d;
 }
 
+// PQ2_0M: same 2-bit codec as PQ2_0, min/max range scale. Dequant: y = m + q * d.
+static __dpct_inline__ void dequantize_pq2_0m(const void * vx, const int64_t ib,
+                                              const int iqs, dfloat2 & v) {
+    const block_pq2_0m * x = (const block_pq2_0m *) vx;
+    const dfloat d = x[ib].d;
+    const dfloat m = x[ib].m;
+
+    const int byte_index_0 = iqs / 4;
+    const int bit_offset_0 = (iqs % 4) * 2;
+
+    const int byte_index_1 = (iqs + 1) / 4;
+    const int bit_offset_1 = ((iqs + 1) % 4) * 2;
+
+    const int c0 = (x[ib].qs[byte_index_0] >> bit_offset_0) & 0x3;
+    const int c1 = (x[ib].qs[byte_index_1] >> bit_offset_1) & 0x3;
+
+#ifdef GGML_SYCL_F16
+    v.s0() = (dfloat) c0 * d + m;
+    v.s1() = (dfloat) c1 * d + m;
+#else
+    v.x() = (dfloat) c0 * d + m;
+    v.y() = (dfloat) c1 * d + m;
+#endif // GGML_SYCL_F16
+}
+
 static __dpct_inline__ void dequantize_q4_1(const void *vx, const int64_t ib,
                                             const int iqs, dfloat2 &v) {
     const block_q4_1 * x = (const block_q4_1 *) vx;

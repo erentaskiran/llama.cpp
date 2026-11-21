@@ -373,6 +373,12 @@ static void set_rows_sycl(ggml_backend_sycl_context & ctx, const ggml_tensor * s
                 ne10, ne11, ne12, ne13, nb00, nb01,
                 nb02, nb03, nb10, nb11, nb12, nb13, nb1, nb2, nb3, stream);
             break;
+        case GGML_TYPE_PQ2_0M:
+            set_rows_sycl_q<TIn, TIdx, block_pq2_0m, QK_PQ2_0, cpy_blck_f32_pq2_0m>(
+                src0_d, src1_d, (block_pq2_0m *) dst->data, ne00, ne01, ne02, ne03,
+                ne10, ne11, ne12, ne13, nb00, nb01,
+                nb02, nb03, nb10, nb11, nb12, nb13, nb1, nb2, nb3, stream);
+            break;
         case GGML_TYPE_Q5_1:
             set_rows_sycl_q<TIn, TIdx, block_q5_1, QK5_1, cpy_blck_f32_q5_1>(
                 src0_d, src1_d, (block_q5_1 *) dst->data, ne00, ne01, ne02, ne03,

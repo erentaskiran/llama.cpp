@@ -103,6 +103,43 @@ inline void cpy_blck_f32_q2_0(const char * cxi, char * cdsti) {
     }
 }
 
+// PQ2_0M: min/max (range-scale) 2-bit codec, bit-for-bit with
+// quantize_row_pq2_0m_ref (ggml-quants.c). d = (max - min) / 3, m = min,
+// dequant y = m + q*d, q in {0, 1, 2, 3}.
+inline void cpy_blck_f32_pq2_0m(const char * cxi, char * cdsti) {
+    const float * xi    = (const float *) cxi;
+    block_pq2_0m * dsti = (block_pq2_0m *) cdsti;
+
+    float vmin = FLT_MAX;
+    float vmax = -FLT_MAX;
+
+    for (int j = 0; j < QK_PQ2_0; ++j) {
+        const float v = xi[j];
+        if (v < vmin) vmin = v;
+        if (v > vmax) vmax = v;
+    }
+
+    const float d  = (vmax - vmin) / 3.0f;
+    const float id = d > 0.0f ? 1.0f / d : 0.0f;
+
+    dsti->d = d;
+    dsti->m = vmin;
+
+    for (int j = 0; j < QK_PQ2_0 / 4; ++j) {
+        dsti->qs[j] = 0;
+    }
+
+    for (int j = 0; j < QK_PQ2_0; ++j) {
+        // sycl::round is round-half-away-from-zero, i.e. the C roundf() the reference uses
+        int q = (int) sycl::round((float) ((xi[j] - vmin) * id));
+        q = dpct::max(0, dpct::min(3, q));
+
+        const int byte_index = j / 4;
+        const int bit_offset = (j % 4) * 2;
+        dsti->qs[byte_index] |= (uint8_t) q << bit_offset;
+    }
+}
+
 inline int best_index_mxfp4(const float x, const float e) {
     int best_index = 0;
     float best_err = sycl::fabs((float) (kvalues_mxfp4[0] * e - x));

@@ -710,6 +710,8 @@ static to_t_sycl_t<dst_t> ggml_get_dequant_sycl(ggml_type type, ggml_tensor * ds
                 return dequantize_row_pq2_0_sycl_reorder;
             }
             return dequantize_block_sycl<QK_PQ2_0, QR_PQ2_0, dequantize_pq2_0, dst_t>;
+        case GGML_TYPE_PQ2_0M:
+            return dequantize_block_sycl<QK_PQ2_0, QR_PQ2_0, dequantize_pq2_0m, dst_t>;
         case GGML_TYPE_Q4_0:
             if (is_reordered_src0(dst)) {
                 return dequantize_row_q4_0_sycl_reorder;
@@ -855,6 +857,8 @@ to_fp16_nc_sycl_t ggml_get_to_fp16_nc_sycl(ggml_type type) {
             return dequantize_block_nc_sycl<QK_PTQ1_0, QR_PTQ1_0, dequantize_ptq1_0>;
         case GGML_TYPE_PQ2_0:
             return dequantize_block_nc_sycl<QK_PQ2_0, QR_PQ2_0, dequantize_pq2_0>;
+        case GGML_TYPE_PQ2_0M:
+            return dequantize_block_nc_sycl<QK_PQ2_0, QR_PQ2_0, dequantize_pq2_0m>;
         case GGML_TYPE_Q4_0:
             return dequantize_block_nc_sycl<QK4_0, QR4_0, dequantize_q4_0>;
         case GGML_TYPE_Q4_1:
