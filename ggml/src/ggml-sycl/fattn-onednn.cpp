@@ -21,8 +21,13 @@
 // cap oneDNN declines and prefill takes the bounded-chunk MKL-FA path (32 MiB scratch) instead.
 // 0 = unlimited, negative = never stage a quantized cache through oneDNN.
 static int ggml_sycl_fa_onednn_max_kv_quant() {
-    static const int cap = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN_MAX_KV_QUANT", 65536);
+    static const int cap = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN_MAX_KV_QUANT", 131072);
     return cap;
+}
+
+static int ggml_sycl_fa_onednn_min_kv_quant() {
+    static const int min_kv = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN_MIN_KV_QUANT", 128);
+    return min_kv;
 }
 
 bool ggml_sycl_fattn_onednn_binds_kv(const ggml_tensor * K, const ggml_tensor * V) {
@@ -91,7 +96,7 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use
                 return false;
             }
         }
-        if (use_shape_limit && (Q->ne[1] < 32 || K->ne[1] < 1024)) {
+        if (use_shape_limit && (Q->ne[1] < 32 || K->ne[1] < ggml_sycl_fa_onednn_min_kv_quant())) {
             return false;
         }
         for (const ggml_tensor * t : {K, V}) {
