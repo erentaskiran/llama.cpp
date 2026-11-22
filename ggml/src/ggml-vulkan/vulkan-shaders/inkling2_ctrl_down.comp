@@ -1,0 +1,87 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer A { float data_a[]; };
+layout(binding = 1) readonly buffer B { float data_b[]; };
+layout(binding = 2) readonly buffer W { float data_w[]; };
+layout(binding = 3) writeonly buffer D { float data_d[]; };
+
+layout(push_constant) uniform parameter {
+    uint n;
+    uint n_out;
+    uint n_tok;
+    uint a_off;
+    uint b_off;
+    uint w_off;
+    uint dst_off;
+    uint a_s1;
+    uint b_s1;
+    uint w_s1;
+    float eps_a;
+    float eps_b;
+} p;
+
+shared float s_a[128];
+shared float s_b[128];
+
+void main() {
+    const uint o = gl_WorkGroupID.x;
+    const uint t = gl_WorkGroupID.y;
+    if (o >= p.n_out || t >= p.n_tok) {
+        return;
+    }
+
+    const uint tid = gl_LocalInvocationID.x;
+    const uint a_base = p.a_off + t * p.a_s1;
+    const uint b_base = p.b_off + t * p.b_s1;
+    const uint w_base = p.w_off + o * p.w_s1;
+
+    // Single pass: accumulate ||a||^2, ||b||^2, <W_a, a>, <W_b, b> simultaneously!
+    // Since scale_a and scale_b are scalars, <W_a, scale_a*a> + <W_b, scale_b*b>
+    // == scale_a * <W_a, a> + scale_b * <W_b, b>, reading a, b, and W only ONCE!
+    float sum_a = 0.0;
+    float sum_b = 0.0;
+    float dot_a = 0.0;
+    float dot_b = 0.0;
+    for (uint i = tid; i < p.n; i += 128u) {
+        const float va = data_a[a_base + i];
+        const float vb = data_b[b_base + i];
+        sum_a += va * va;
+        sum_b += vb * vb;
+        dot_a += data_w[w_base + i] * va;
+        dot_b += data_w[w_base + p.n + i] * vb;
+    }
+
+    s_a[tid] = sum_a;
+    s_b[tid] = sum_b;
+    barrier();
+
+    [[unroll]] for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_a[tid] += s_a[tid + stride];
+            s_b[tid] += s_b[tid + stride];
+        }
+        barrier();
+    }
+
+    const float scale_a = inversesqrt(s_a[0] / float(p.n) + p.eps_a);
+    const float scale_b = inversesqrt(s_b[0] / float(p.n) + p.eps_b);
+
+    barrier();
+    s_a[tid] = scale_a * dot_a + scale_b * dot_b;
+    barrier();
+
+    [[unroll]] for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_a[tid] += s_a[tid + stride];
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        data_d[p.dst_off + t * p.n_out + o] = s_a[0];
+    }
+}

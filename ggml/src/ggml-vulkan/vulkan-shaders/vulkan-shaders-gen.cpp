@@ -1117,6 +1117,17 @@ void process_shaders() {
     string_to_spv("inkling2_conv_f32",        "inkling2_conv.comp",        {});
     string_to_spv("inkling2_conv_state_f32",  "inkling2_conv_state.comp",  {});
     string_to_spv("inkling2_conv_dyn_f32",    "inkling2_conv_dyn.comp",    {});
+    for (int ms : {4, 8, 16}) {
+        for (int nq : {1, 2, 3, 4}) {
+            string_to_spv("inkling2_mix_s" + std::to_string(ms) + "_q" + std::to_string(nq) + "_f32",
+                          "inkling2_mix.comp",
+                          {{"MAX_STATES", std::to_string(ms) + "u"}, {"N_Q", std::to_string(nq) + "u"}});
+        }
+    }
+    string_to_spv("inkling2_ctrl_down_f32",   "inkling2_ctrl_down.comp",   {});
+    string_to_spv("inkling2_ctrl_out_f32",    "inkling2_ctrl_out.comp",    {});
+    string_to_spv("inkling2_ctrl_norm_f32",   "inkling2_ctrl_norm.comp",   {});
+    string_to_spv("inkling2_ctrl_tail_f32",   "inkling2_ctrl_tail.comp",   {});
     string_to_spv("inkling2_relbias_sub_f32", "inkling2_relbias_sub.comp", {});
     string_to_spv("inkling2_relbias_f16_f16", "inkling2_relbias.comp", {{"MASK_TYPE", "float16_t"}, {"DST_TYPE", "float16_t"}});
     string_to_spv("inkling2_relbias_f16_f32", "inkling2_relbias.comp", {{"MASK_TYPE", "float16_t"}, {"DST_TYPE", "float"}});

@@ -1,0 +1,146 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer P { float data_p[]; };
+layout(binding = 1) readonly buffer X { float data_x[]; };
+layout(binding = 2) readonly buffer Q { float data_q[]; };
+layout(binding = 3) writeonly buffer D { float data_d[]; };
+
+layout(push_constant) uniform parameter {
+    uint n;
+    uint n_states;
+    uint n_tok;
+    uint p_off;
+    uint x_off;
+    uint q_off;
+    uint dst_off;
+    uint p_s1;
+    uint p_s2;
+    uint x_s2;
+    uint q_s1;
+    float eps;
+    float scale;
+    uint _pad;
+} p;
+
+const uint NK = 1u + MAX_STATES * N_Q;
+
+shared float s_red[16][256];
+shared float s_tot[NK];
+shared float s_weights[N_Q * MAX_STATES];
+
+void main() {
+    const uint t = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    if (t >= p.n_tok) {
+        return;
+    }
+
+    const uint tid = gl_LocalInvocationID.x;
+    const uint n_p = p.n_states - 1u;
+    const uint p_tok = p.p_off + t * p.p_s2;
+    const uint x_tok = p.x_off + t * p.x_s2;
+    const uint y_tok = p.dst_off + t * N_Q * p.n;
+
+    float acc[NK];
+    [[unroll]] for (uint k = 0u; k < NK; ++k) {
+        acc[k] = 0.0;
+    }
+
+    for (uint i = tid; i < p.n; i += 256u) {
+        float qv[N_Q];
+        [[unroll]] for (uint j = 0u; j < N_Q; ++j) {
+            qv[j] = data_q[p.q_off + j * p.q_s1 + i];
+        }
+        const float xv = data_x[x_tok + i];
+        acc[0] += xv * xv;
+
+        [[unroll]] for (uint l = 0u; l < MAX_STATES; ++l) {
+            if (l < p.n_states) {
+                const float sv = (l < n_p) ? data_p[p_tok + l * p.p_s1 + i] : xv;
+                [[unroll]] for (uint j = 0u; j < N_Q; ++j) {
+                    acc[1u + l * N_Q + j] += sv * qv[j];
+                }
+            }
+        }
+    }
+
+    // Reduce acc[0..NK-1] in chunks of 16 values using 16 KB shared memory.
+    const uint g_id   = tid >> 4u;
+    const uint g_lane = tid & 15u;
+    for (uint k_base = 0u; k_base < NK; k_base += 16u) {
+        const uint count = min(16u, NK - k_base);
+        for (uint m = 0u; m < count; ++m) {
+            s_red[m][tid] = acc[k_base + m];
+        }
+        barrier();
+
+        if (g_id < count) {
+            float partial = 0.0;
+            const uint base16 = g_lane * 16u;
+            [[unroll]] for (uint u = 0u; u < 16u; ++u) {
+                partial += s_red[g_id][base16 + u];
+            }
+            s_red[g_id][g_lane] = partial;
+        }
+        barrier();
+
+        if (g_id < count && g_lane == 0u) {
+            float tot = 0.0;
+            [[unroll]] for (uint u = 0u; u < 16u; ++u) {
+                tot += s_red[g_id][u];
+            }
+            s_tot[k_base + g_id] = tot;
+        }
+        barrier();
+    }
+
+    if (tid < N_Q) {
+        const uint j = tid;
+        const float x_scale = inversesqrt(s_tot[0] / float(p.n) + p.eps);
+
+        float logits[MAX_STATES];
+        float max_logit = -3.402823466e+38;
+        [[unroll]] for (uint l = 0u; l < MAX_STATES; ++l) {
+            if (l < p.n_states) {
+                const float d = s_tot[1u + l * N_Q + j];
+                logits[l] = p.scale * ((l < n_p) ? d : (d * x_scale));
+                max_logit = max(max_logit, logits[l]);
+            }
+        }
+        float sum_e = 0.0;
+        [[unroll]] for (uint l = 0u; l < MAX_STATES; ++l) {
+            if (l < p.n_states) {
+                logits[l] = exp(logits[l] - max_logit);
+                sum_e += logits[l];
+            }
+        }
+        const float inv_sum = 1.0 / sum_e;
+        [[unroll]] for (uint l = 0u; l < MAX_STATES; ++l) {
+            if (l < p.n_states) {
+                s_weights[j * MAX_STATES + l] = logits[l] * inv_sum * ((l < n_p) ? 1.0 : x_scale);
+            }
+        }
+    }
+    barrier();
+
+    for (uint i = tid; i < p.n; i += 256u) {
+        float outv[N_Q];
+        [[unroll]] for (uint j = 0u; j < N_Q; ++j) {
+            outv[j] = 0.0;
+        }
+        [[unroll]] for (uint l = 0u; l < MAX_STATES; ++l) {
+            if (l < p.n_states) {
+                const float sv = (l < n_p) ? data_p[p_tok + l * p.p_s1 + i] : data_x[x_tok + i];
+                [[unroll]] for (uint j = 0u; j < N_Q; ++j) {
+                    outv[j] += sv * s_weights[j * MAX_STATES + l];
+                }
+            }
+        }
+        [[unroll]] for (uint j = 0u; j < N_Q; ++j) {
+            data_d[y_tok + j * p.n + i] = outv[j];
+        }
+    }
+}

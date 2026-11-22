@@ -825,6 +825,81 @@ struct vk_op_inkling2_conv_dyn_push_constants {
     float s1;
 };
 
+struct vk_op_inkling2_mix_push_constants {
+    uint32_t n;
+    uint32_t n_states;
+    uint32_t n_tok;
+    uint32_t p_off;
+    uint32_t x_off;
+    uint32_t q_off;
+    uint32_t dst_off;
+    uint32_t p_s1;
+    uint32_t p_s2;
+    uint32_t x_s2;
+    uint32_t q_s1;
+    float eps;
+    float scale;
+    uint32_t _pad;
+};
+
+struct vk_op_inkling2_ctrl_down_push_constants {
+    uint32_t n;
+    uint32_t n_out;
+    uint32_t n_tok;
+    uint32_t a_off;
+    uint32_t b_off;
+    uint32_t w_off;
+    uint32_t dst_off;
+    uint32_t a_s1;
+    uint32_t b_s1;
+    uint32_t w_s1;
+    float eps_a;
+    float eps_b;
+};
+
+struct vk_op_inkling2_ctrl_out_push_constants {
+    uint32_t n;
+    uint32_t n_h;
+    uint32_t n_rows;
+    uint32_t f_off;
+    uint32_t g_off;
+    uint32_t h_off;
+    uint32_t x_off;
+    uint32_t m_off;
+    uint32_t dst_off;
+    uint32_t f_s1;
+    uint32_t g_s1;
+    uint32_t x_s1;
+    uint32_t m_s1;
+};
+
+struct vk_op_inkling2_ctrl_norm_push_constants {
+    uint32_t n;
+    uint32_t n_tok;
+    uint32_t a_off;
+    uint32_t b_off;
+    uint32_t dst_off;
+    uint32_t a_s1;
+    uint32_t b_s1;
+    uint32_t dst_s1;
+    float eps_a;
+    float eps_b;
+};
+
+struct vk_op_inkling2_ctrl_tail_push_constants {
+    uint32_t n;
+    uint32_t n_el;
+    uint32_t f_off;
+    uint32_t g_off;
+    uint32_t x_off;
+    uint32_t m_off;
+    uint32_t dst_off;
+    uint32_t f_s1;
+    uint32_t g_s1;
+    uint32_t x_s1;
+    uint32_t m_s1;
+};
+
 struct vk_op_inkling2_relbias_sub_push_constants {
     uint32_t n_rows;
     uint32_t n_head;

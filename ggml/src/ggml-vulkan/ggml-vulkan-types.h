@@ -1011,6 +1011,11 @@ struct vk_device_struct {
     vk_pipeline pipeline_inkling2_conv_f32;
     vk_pipeline pipeline_inkling2_conv_state_f32;
     vk_pipeline pipeline_inkling2_conv_dyn_f32;
+    vk_pipeline pipeline_inkling2_mix[3][4];
+    vk_pipeline pipeline_inkling2_ctrl_down_f32;
+    vk_pipeline pipeline_inkling2_ctrl_out_f32;
+    vk_pipeline pipeline_inkling2_ctrl_norm_f32;
+    vk_pipeline pipeline_inkling2_ctrl_tail_f32;
     vk_pipeline pipeline_inkling2_relbias_sub_f32;
     vk_pipeline pipeline_inkling2_relbias[2][2];
     vk_pipeline pipeline_pool1d_f32;
@@ -1313,6 +1318,11 @@ enum ggml_vk_inkling2_type {
     GGML_VK_INKLING2_CONV,
     GGML_VK_INKLING2_CONV_STATE,
     GGML_VK_INKLING2_CONV_DYN,
+    GGML_VK_INKLING2_MIX,
+    GGML_VK_INKLING2_CTRL_DOWN,
+    GGML_VK_INKLING2_CTRL_OUT,
+    GGML_VK_INKLING2_CTRL_NORM,
+    GGML_VK_INKLING2_CTRL_TAIL,
     GGML_VK_INKLING2_RELBIAS,
 };
 

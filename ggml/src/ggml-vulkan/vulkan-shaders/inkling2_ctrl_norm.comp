@@ -1,0 +1,66 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer A { float data_a[]; };
+layout(binding = 1) readonly buffer B { float data_b[]; };
+layout(binding = 2) writeonly buffer D { float data_d[]; };
+
+layout(push_constant) uniform parameter {
+    uint n;
+    uint n_tok;
+    uint a_off;
+    uint b_off;
+    uint dst_off;
+    uint a_s1;
+    uint b_s1;
+    uint dst_s1;
+    float eps_a;
+    float eps_b;
+} p;
+
+shared float s_a[256];
+shared float s_b[256];
+
+void main() {
+    const uint t = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    if (t >= p.n_tok) {
+        return;
+    }
+
+    const uint tid = gl_LocalInvocationID.x;
+    const uint a_base = p.a_off + t * p.a_s1;
+    const uint b_base = p.b_off + t * p.b_s1;
+    const uint d_base = p.dst_off + t * p.dst_s1;
+
+    float sum_a = 0.0;
+    float sum_b = 0.0;
+    for (uint i = tid; i < p.n; i += 256u) {
+        const float va = data_a[a_base + i];
+        const float vb = data_b[b_base + i];
+        sum_a += va * va;
+        sum_b += vb * vb;
+    }
+
+    s_a[tid] = sum_a;
+    s_b[tid] = sum_b;
+    barrier();
+
+    [[unroll]] for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_a[tid] += s_a[tid + stride];
+            s_b[tid] += s_b[tid + stride];
+        }
+        barrier();
+    }
+
+    const float scale_a = inversesqrt(s_a[0] / float(p.n) + p.eps_a);
+    const float scale_b = inversesqrt(s_b[0] / float(p.n) + p.eps_b);
+
+    for (uint i = tid; i < p.n; i += 256u) {
+        data_d[d_base + i]       = scale_a * data_a[a_base + i];
+        data_d[d_base + p.n + i] = scale_b * data_b[b_base + i];
+    }
+}

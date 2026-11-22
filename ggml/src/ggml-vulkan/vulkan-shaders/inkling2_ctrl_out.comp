@@ -1,0 +1,80 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer F { float data_f[]; };
+layout(binding = 1) readonly buffer G { float data_g[]; };
+layout(binding = 2) readonly buffer H { float data_h[]; };
+layout(binding = 3) readonly buffer X { float data_x[]; };
+layout(binding = 4) readonly buffer M { float data_m[]; };
+layout(binding = 5) writeonly buffer D { float data_d[]; };
+
+layout(push_constant) uniform parameter {
+    uint n;
+    uint n_h;
+    uint n_rows;
+    uint f_off;
+    uint g_off;
+    uint h_off;
+    uint x_off;
+    uint m_off;
+    uint dst_off;
+    uint f_s1;
+    uint g_s1;
+    uint x_s1;
+    uint m_s1;
+} p;
+
+shared float s_f[256];
+shared float s_g[256];
+
+float safe_tanh(float x) {
+    return tanh(clamp(x, -15.0, 15.0));
+}
+
+void main() {
+    const uint tid    = gl_LocalInvocationID.x;
+    const uint g      = tid >> 5u;
+    const uint lane   = tid & 31u;
+    const uint wg_idx = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    const uint row    = wg_idx * 8u + g;
+
+    float df = 0.0;
+    float dg = 0.0;
+    uint r = 0u;
+    uint t = 0u;
+    if (row < p.n_rows) {
+        r = row % p.n;
+        t = row / p.n;
+        const uint h_base = p.h_off + t * p.n_h;
+        const uint f_base = p.f_off + r * p.f_s1;
+        const uint g_base = p.g_off + r * p.g_s1;
+        for (uint k = lane; k < p.n_h; k += 32u) {
+            const float hv = data_h[h_base + k];
+            df += data_f[f_base + k] * hv;
+            dg += data_g[g_base + k] * hv;
+        }
+    }
+
+    s_f[tid] = df;
+    s_g[tid] = dg;
+    barrier();
+
+    [[unroll]] for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+        if (lane < stride) {
+            s_f[tid] += s_f[tid + stride];
+            s_g[tid] += s_g[tid + stride];
+        }
+        barrier();
+    }
+
+    if (lane == 0u && row < p.n_rows) {
+        const float xv = data_x[p.x_off + t * p.x_s1 + r];
+        const float mv = data_m[p.m_off + t * p.m_s1 + r];
+        const float kept  = xv - safe_tanh(s_f[g * 32u]) * xv;
+        const float added = safe_tanh(s_g[g * 32u]) * mv;
+        data_d[p.dst_off + t * p.n + r] = kept + added;
+    }
+}
