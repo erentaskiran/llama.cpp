@@ -18,25 +18,6 @@
 // set minimum query length to treat as prefill (32)
 #define GGML_SYCL_FA_ONEDNN_MIN_Q 32
 
-// Default KV-length ceiling for a *quantized* KV cache (GGML_SYCL_FA_ONEDNN_MAX_KV_QUANT).
-// A quantized cache has to be staged as a dense F16 copy of K and V for the graph. On B580 (12 GiB):
-// - q4_0 / q8_0 hit xe watchdog DEVICE_LOST past ~96K (98304); 90K runs cleanly at ~673 tok/s.
-// - pq2_0m uses half the KV VRAM (1.125 GiB @ 128K) and runs cleanly through 128K+8K (139264) at ~558 tok/s.
-// Past the cap oneDNN declines and prefill takes the bounded-chunk MKL-FA path (32 MiB scratch) instead.
-// Explicit GGML_SYCL_FA_ONEDNN_MAX_KV_QUANT overrides both defaults (0 = unlimited, negative = disabled).
-static int ggml_sycl_fa_onednn_max_kv_quant(bool is_pq2) {
-    static const char * env = std::getenv("GGML_SYCL_FA_ONEDNN_MAX_KV_QUANT");
-    if (env != nullptr) {
-        return std::atoi(env);
-    }
-    return is_pq2 ? 139264 : 98304;
-}
-
-static int ggml_sycl_fa_onednn_min_kv_quant() {
-    static const int min_kv = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN_MIN_KV_QUANT", 128);
-    return min_kv;
-}
-
 // GGML_SYCL_FA_ONEDNN_IMPLICIT_CAUSAL (default 1): when the mask is proven to be exactly the
 // bottom_right causal pattern, build oneDNN's GenIndex-based implicit causal SDPA graph instead of
 // feeding the mask, so the causal prefill reads zero mask bytes. 0 forces the explicit-mask path
@@ -44,6 +25,26 @@ static int ggml_sycl_fa_onednn_min_kv_quant() {
 static bool ggml_sycl_fa_onednn_implicit_causal() {
     static const bool on = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN_IMPLICIT_CAUSAL", 1) != 0;
     return on;
+}
+
+// Default KV-length ceiling for a *quantized* KV cache (GGML_SYCL_FA_ONEDNN_MAX_KV_QUANT).
+// A quantized cache has to be staged as a dense F16 copy of K and V for the graph. On B580 (12 GiB):
+// - With implicit causal SDPA (default ON, zero mask reads), pq2_0m, q4_0+pq2_0m, and q4_0 all run
+//   cleanly through 128K+8K (139264) at ~595-607 tok/s without tripping the xe watchdog.
+// - With explicit mask (IMPLICIT_CAUSAL=0), q4_0/q8_0 hit xe watchdog past ~96K (98304).
+// Past the cap oneDNN declines and prefill takes the bounded-chunk MKL-FA path (32 MiB scratch) instead.
+// Explicit GGML_SYCL_FA_ONEDNN_MAX_KV_QUANT overrides both defaults (0 = unlimited, negative = disabled).
+static int ggml_sycl_fa_onednn_max_kv_quant(bool is_pq2) {
+    static const char * env = std::getenv("GGML_SYCL_FA_ONEDNN_MAX_KV_QUANT");
+    if (env != nullptr) {
+        return std::atoi(env);
+    }
+    return (is_pq2 || ggml_sycl_fa_onednn_implicit_causal()) ? 139264 : 98304;
+}
+
+static int ggml_sycl_fa_onednn_min_kv_quant() {
+    static const int min_kv = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN_MIN_KV_QUANT", 128);
+    return min_kv;
 }
 
 extern int g_ggml_sycl_enable_graph;
