@@ -300,6 +300,7 @@ struct GemmMT {
     void *C;
     Epi epi;
     int M, N, K;
+    int sw = 0;
 
     using D = dt<BF16>;
     static constexpr int MB = MT_M / 8, NB = MT_N / 16, WG = 16 * WG_M * WG_N;
@@ -307,8 +308,27 @@ struct GemmMT {
     void operator()(sycl::nd_item<2> it) const {
         const auto sgp = it.get_sub_group();
         const int sg = sgp.get_group_linear_id();
-        const int m0 = ((int)it.get_group(0) * WG_M + sg / WG_N) * MT_M;
-        const int n0 = ((int)it.get_group(1) * WG_N + sg % WG_N) * MT_N;
+        const int GM = (int)it.get_group_range(0);
+        const int GN = (int)it.get_group_range(1);
+        int gm = (int)it.get_group(0), gn = (int)it.get_group(1);
+        if (sw > 0 && GM > 1) {
+            const int lin = gm * GN + gn;
+            const int grp = lin / (GM * sw);
+            const int rem = lin - grp * (GM * sw);
+            const int w   = sycl::min(sw, GN - grp * sw);
+            gm = rem / w;
+            gn = grp * sw + (rem - gm * w);
+        } else if (sw < 0 && GN > 1) {
+            const int s   = -sw;
+            const int lin = gm * GN + gn;
+            const int grp = lin / (GN * s);
+            const int rem = lin - grp * (GN * s);
+            const int h   = sycl::min(s, GM - grp * s);
+            gn = rem / h;
+            gm = grp * s + (rem - gn * h);
+        }
+        const int m0 = (gm * WG_M + sg / WG_N) * MT_M;
+        const int n0 = (gn * WG_N + sg % WG_N) * MT_N;
         const surf sbs(B, N * 4, K / 16, N * 4), ssb(SB, N * 2, K / GS, N * 2);
         // lane l gets SA[s, m + l] (pad columns past M are junk)
         const surf ssa(SA, ldsa(M) * 2, K / GS, ldsa(M) * 2);
@@ -426,6 +446,7 @@ struct GemmMT_SwiGLU {
     const unsigned short * SBu;
     float *                C;    // fp32 [M, N]: silu(gate) * up
     int M, N, K;
+    int sw = 0;
 
     using D = dt<BF16>;
     // MB row blocks of 8, NB column blocks of 16 per matrix (gate and up share the same columns)
@@ -435,8 +456,27 @@ struct GemmMT_SwiGLU {
     void operator()(sycl::nd_item<2> it) const {
         const auto sgp = it.get_sub_group();
         const int  sg  = sgp.get_group_linear_id();
-        const int  m0 = ((int) it.get_group(0) * WG_M + sg / WG_N) * MT_M;
-        const int  n0 = ((int) it.get_group(1) * WG_N + sg % WG_N) * MT_N;
+        const int  GM  = (int) it.get_group_range(0);
+        const int  GN  = (int) it.get_group_range(1);
+        int gm = (int) it.get_group(0), gn = (int) it.get_group(1);
+        if (sw > 0 && GM > 1) {
+            const int lin = gm * GN + gn;
+            const int grp = lin / (GM * sw);
+            const int rem = lin - grp * (GM * sw);
+            const int w   = sycl::min(sw, GN - grp * sw);
+            gm = rem / w;
+            gn = grp * sw + (rem - gm * w);
+        } else if (sw < 0 && GN > 1) {
+            const int s   = -sw;
+            const int lin = gm * GN + gn;
+            const int grp = lin / (GN * s);
+            const int rem = lin - grp * (GN * s);
+            const int h   = sycl::min(s, GM - grp * s);
+            gn = rem / h;
+            gm = grp * s + (rem - gn * h);
+        }
+        const int  m0 = (gm * WG_M + sg / WG_N) * MT_M;
+        const int  n0 = (gn * WG_N + sg % WG_N) * MT_N;
         const surf sbg(Bg, N * 4, K / 16, N * 4), ssbg(SBg, N * 2, K / GS, N * 2);
         const surf sbu(Bu, N * 4, K / 16, N * 4), ssbu(SBu, N * 2, K / GS, N * 2);
         // lane l gets SA[s, m + l] (pad columns past M are junk)

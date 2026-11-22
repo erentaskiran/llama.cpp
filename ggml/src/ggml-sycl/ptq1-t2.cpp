@@ -254,36 +254,50 @@ void gemm_tile(sycl::queue & q, const int8_t * Aq, const uint16_t * SA, const ui
                int M, int N, int K) {
     const size_t    tm = MT_M * WG_M, tn = MT_N * WG_N;
     const Epi       epi{ nullptr, nullptr, 0, 1 };
+    const int       sw = ggml_sycl_knob("GGML_SYCL_T2_GEMM_SWIZZLE", 24);
     const sycl::range<2> local(1, 16 * WG_M * WG_N);
     const sycl::range<2> global((M + tm - 1) / tm, (N + tn - 1) / tn * local[1]);
     q.parallel_for(sycl::nd_range<2>(global, local),
                    int8dpas::GemmMT<false, 0, MT_M, MT_N, WG_M, WG_N, 0, true>{
-                       nullptr, (const signed char *) Aq, SA, B, SB, C, epi, M, N, K });
+                       nullptr, (const signed char *) Aq, SA, B, SB, C, epi, M, N, K, sw });
 }
 
-// GGML_SYCL_T2_GEMM_GLU: the gate weight and the up weight of the SAME columns in one GemmMT_SwiGLU (8 x 64 tile, 4 gate
-// + 4 up column blocks = the 8 float8 accumulators of GemmMT<8, 128, 8, 2>): Aq/SA are read once per 128-group.
-void gemm_glu(sycl::queue & q, const int8_t * Aq, const uint16_t * SA, const uint32_t * Bg, const uint16_t * SBg,
-              const uint32_t * Bu, const uint16_t * SBu, float * C, int M, int N, int K) {
-    constexpr int MT_M = 8, MT_N = 64, WG_M = 8, WG_N = 2;
+// GGML_SYCL_T2_GEMM_GLU: the gate weight and the up weight of the SAME columns in one GemmMT_SwiGLU.
+// Default tile {16, 32, 8, 2} for M > 64 (128x64 WG tile, 8 float8 accumulators, 2x M-reuse on Bg/Bu,
+// 8 subgroups along M sharing the same gate+up columns in L1) and {16, 32, 4, 2} for M <= 64.
+// GGML_SYCL_T2_GEMM_GLU_TILE: 0={8,64,8,2}, 1={16,32,4,2}, 2={16,32,8,2}.
+template <int MT_M, int MT_N, int WG_M, int WG_N>
+void gemm_glu_tile(sycl::queue & q, const int8_t * Aq, const uint16_t * SA, const uint32_t * Bg, const uint16_t * SBg,
+                   const uint32_t * Bu, const uint16_t * SBu, float * C, int M, int N, int K) {
     const size_t    tm = MT_M * WG_M, tn = MT_N * WG_N;
+    const int       sw = ggml_sycl_knob("GGML_SYCL_T2_GEMM_SWIZZLE", 24);
     const sycl::range<2> local(1, 16 * WG_M * WG_N);
     const sycl::range<2> global((M + tm - 1) / tm, (N + tn - 1) / tn * local[1]);
     q.parallel_for(sycl::nd_range<2>(global, local),
                    int8dpas::GemmMT_SwiGLU<false, 0, MT_M, MT_N, WG_M, WG_N, 0, true>{
-                       nullptr, (const signed char *) Aq, SA, Bg, SBg, Bu, SBu, C, M, N, K });
+                       nullptr, (const signed char *) Aq, SA, Bg, SBg, Bu, SBu, C, M, N, K, sw });
+}
+
+void gemm_glu(sycl::queue & q, const int8_t * Aq, const uint16_t * SA, const uint32_t * Bg, const uint16_t * SBg,
+              const uint32_t * Bu, const uint16_t * SBu, float * C, int M, int N, int K) {
+    const int forced = ggml_sycl_knob("GGML_SYCL_T2_GEMM_GLU_TILE", -1);
+    const int tile   = forced >= 0 ? forced : (M <= 64 ? 1 : 2);
+    switch (tile) {
+        case 0: gemm_glu_tile<8, 64, 8, 2>(q, Aq, SA, Bg, SBg, Bu, SBu, C, M, N, K); break;
+        case 1: gemm_glu_tile<16, 32, 4, 2>(q, Aq, SA, Bg, SBg, Bu, SBu, C, M, N, K); break;
+        default: gemm_glu_tile<16, 32, 8, 2>(q, Aq, SA, Bg, SBg, Bu, SBu, C, M, N, K); break;
+    }
 }
 
 // ARC-LAB lab knob GGML_SYCL_PTQ1_T2_TILE = index into TernSYCL's large-M tile table (mt_m, mt_n, wg_m, wg_n):
-// 0 {8,128,8,2} (default) 1 {8,128,4,2} 2 {8,128,4,4} 3 {8,128,16,1} 4 {8,128,2,4} 5 {16,64,4,2} 6 {16,64,8,2}
-// 7 {8,64,8,2} 8 {32,32,4,2}
+// 0 {8,128,8,2} 1 {8,128,4,2} 2 {8,128,4,4} 3 {8,128,16,1} 4 {8,128,2,4} 5 {16,64,4,2} (default)
+// 6 {16,64,8,2} 7 {8,64,8,2} 8 {32,32,4,2}
 void gemm(sycl::queue & q, const int8_t * Aq, const uint16_t * SA, const uint32_t * B, const uint16_t * SB, float * C,
           int M, int N, int K) {
-    // per-batch-size tile (arctune sweep, B580, 2026-10-05): {8,128,2,4} is 7-11% faster for 12-32 rows (n-gram verify
-    // batches), {8,128,8,2} from 48 rows up (prompts). GGML_SYCL_PTQ1_T2_TILE forces one tile for every size;
-    // GGML_SYCL_PTQ1_T2_TILE_SMALL_MAX = largest batch on the small tile (0 = never).
+    // B580 sweep (2026-11-22, DPC++ 7.2.0 AOT, Bonsai 27B): {16,64,4,2} (tile 5) beats {8,128,8,2} across
+    // M=16..2048 (+34 tok/s on pp512/pp2048) and beats {8,128,2,4} at M=16..32.
     const int forced = ggml_sycl_knob("GGML_SYCL_PTQ1_T2_TILE", -1);
-    const int tile   = forced >= 0 ? forced : (M <= ggml_sycl_knob("GGML_SYCL_PTQ1_T2_TILE_SMALL_MAX", 32) ? 4 : 0);
+    const int tile   = forced >= 0 ? forced : 5;
     switch (tile) {
         case 1: gemm_tile<8, 128, 4, 2>(q, Aq, SA, B, SB, C, M, N, K); break;
         case 2: gemm_tile<8, 128, 4, 4>(q, Aq, SA, B, SB, C, M, N, K); break;
@@ -430,6 +444,19 @@ const std::vector<t2_tuned_row> & t2_tuned_table() {
         { 34816, 5120, 5, 1, 4, 1, 2, 2, 0, 1 },    // ffn gate+up merged, 5 rows         0.896
         { 248320, 5120, 5, 0, 4, 1, 2, 4, 0, 1 },   // output head, 5 rows                0.882
         { 14336, 5120, 5, 1, 4, 1, 2, 2, 0, 1 },    // attention q+k+v merged, 5 rows     0.923
+        // Extend the same SGM=4 ord=1 L2-reusing tiles to M=6..8 (still R=2 row-groups) to remove the SGM=8 cliff
+        { 5120, 17408, 6, 0, 4, 8, 4, 2, 0, 1 },
+        { 34816, 5120, 6, 1, 4, 1, 2, 2, 0, 1 },
+        { 248320, 5120, 6, 0, 4, 1, 2, 4, 0, 1 },
+        { 14336, 5120, 6, 1, 4, 1, 2, 2, 0, 1 },
+        { 5120, 17408, 7, 0, 4, 8, 4, 2, 0, 1 },
+        { 34816, 5120, 7, 1, 4, 1, 2, 2, 0, 1 },
+        { 248320, 5120, 7, 0, 4, 1, 2, 4, 0, 1 },
+        { 14336, 5120, 7, 1, 4, 1, 2, 2, 0, 1 },
+        { 5120, 17408, 8, 0, 4, 8, 4, 2, 0, 1 },
+        { 34816, 5120, 8, 1, 4, 1, 2, 2, 0, 1 },
+        { 248320, 5120, 8, 0, 4, 1, 2, 4, 0, 1 },
+        { 14336, 5120, 8, 1, 4, 1, 2, 2, 0, 1 },
         { 14336, 5120, 1, 1, 1, 2, 2, 1, 0, 0 },    // attention q+k+v merged, 1 row      0.974
     };
     return t;
