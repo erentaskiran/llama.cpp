@@ -616,13 +616,21 @@ inline void rot_quant_block(float (&v)[8], float * s, const Item & it, const syc
 }
 }  // namespace
 
+// largest batch the two fused rotation kernels below take (GGML_SYCL_PTQ1_T2_FUSE_MAX_M, default 4096): above it the fusion
+// is refused and the separate ops materialize their activations (5.4 GB at -ub 2048). 512 restores the old cap exactly, for
+// A/B benchmarking. Aq/SA scratch and every index in the kernels are 64-bit, so M * K = 71.3e6 at M = 4096, K = 17408 is safe.
+static int t2_fuse_max_m() {
+    static const int v = ggml_sycl_knob("GGML_SYCL_PTQ1_T2_FUSE_MAX_M", 4096);
+    return v;
+}
+
 // signed 1024-point Hadamard rotation (as fwht.cpp: dst = H (x * signs) / 32, same butterfly order, so the same floats)
 // that also quantizes its output for the T2 mat-vecs which read it next: one 128-lane work-group per 1024 block where
 // fwht.cpp gives a block one 16-lane sub-group (5 sub-groups in all for a decode token), and no quant_a launch after it.
 bool ggml_sycl_t2_fwht_quant(sycl::queue & q, const float * x, const float * signs, float * dst, int64_t M, int64_t K,
                              const void * key, const float * glu_g, const float * glu_u) {
     constexpr int N = 1024;
-    if (K % N != 0 || M <= 0 || M > 512 || !ggml_sycl_knob("GGML_SYCL_PTQ1_T2_FWHTQ", 1)) {
+    if (K % N != 0 || M <= 0 || M > t2_fuse_max_m() || !ggml_sycl_knob("GGML_SYCL_PTQ1_T2_FWHTQ", 1)) {
         return false;
     }
     int8_t *   Aq;
@@ -673,7 +681,7 @@ bool ggml_sycl_t2_add_norm_rot(sycl::queue & q, const float * a, const float * b
                                float eps, float * normed, const float * signs, float * mm, int64_t M, int64_t K,
                                const void * key) {
     constexpr int N = 1024;
-    if (K % N != 0 || K > 8 * N || M <= 0 || M > 512 || !ggml_sycl_knob("GGML_SYCL_PTQ1_T2_NORMQ", 1)) {
+    if (K % N != 0 || K > 8 * N || M <= 0 || M > t2_fuse_max_m() || !ggml_sycl_knob("GGML_SYCL_PTQ1_T2_NORMQ", 1)) {
         return false;
     }
     const bool rot = signs != nullptr;
