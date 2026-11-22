@@ -15,4 +15,8 @@ bool ggml_sycl_fattn_onednn_binds_kv(const ggml_tensor * K, const ggml_tensor * 
 // execute the cached SDPA partition, write the f32 dst. Falls back to the TILE kernel on any failure.
 void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 
+// Called at the start of every graph_compute: invalidates the per-graph implicit causal mask
+// classification cache so a verdict never outlives the forward pass that produced it.
+void ggml_sycl_fa_onednn_new_graph();
+
 #endif // GGML_SYCL_FATTN_ONEDNN_HPP
