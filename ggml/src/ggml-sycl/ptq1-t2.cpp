@@ -628,7 +628,7 @@ static int t2_fuse_max_m() {
 // that also quantizes its output for the T2 mat-vecs which read it next: one 128-lane work-group per 1024 block where
 // fwht.cpp gives a block one 16-lane sub-group (5 sub-groups in all for a decode token), and no quant_a launch after it.
 bool ggml_sycl_t2_fwht_quant(sycl::queue & q, const float * x, const float * signs, float * dst, int64_t M, int64_t K,
-                             const void * key, const float * glu_g, const float * glu_u) {
+                             const void * key, const float * glu_g, const float * glu_u, bool sigmoid_gate) {
     constexpr int N = 1024;
     if (K % N != 0 || M <= 0 || M > t2_fuse_max_m() || !ggml_sycl_knob("GGML_SYCL_PTQ1_T2_FWHTQ", 1)) {
         return false;
@@ -648,7 +648,16 @@ bool ggml_sycl_t2_fwht_quant(sycl::queue & q, const float * x, const float * sig
             const int64_t m = r / nblk, kb = r % nblk;
             const float * sgn = signs + kb * N;
             float         v[8];
-            if (glu_g) {  // SWIGLU folded in: x = silu(g) * u, as ggml_sycl_op_swiglu computes it
+            if (glu_g && sigmoid_gate) {  // attn_out * sigmoid(gate) folded in, as qwen35's full-attention layers compute it
+                const float * gp = glu_g + r * N;
+                const float * up = glu_u + r * N;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int e  = lane + 16 * j + 128 * sgi;
+                    const float xv = up[e] / (1.0f + sycl::exp(-gp[e]));
+                    v[j]           = xv * (1.0f / 32.0f) * sgn[e];
+                }
+            } else if (glu_g) {  // SWIGLU folded in: x = silu(g) * u, as ggml_sycl_op_swiglu computes it
                 const float * gp = glu_g + r * N;
                 const float * up = glu_u + r * N;
 #pragma unroll
@@ -665,6 +674,64 @@ bool ggml_sycl_t2_fwht_quant(sycl::queue & q, const float * x, const float * sig
                     const int e = lane + 16 * j + 128 * sgi;
                     v[j]        = src[e] * (1.0f / 32.0f) * sgn[e];
                 }
+            }
+            rot_quant_block(v, sl.get_multi_ptr<sycl::access::decorated::no>().get(), it, sg, lane, sgi, dst + r * N,
+                            Aq + m * K + kb * N, SA, kb * (N / QK), lda, m);
+        });
+    });
+    g_quant_have = quant_key{ key, dst, K, M, K, g_graph.load() };
+    return true;
+}
+
+// GDN gated norm folded into the same rotation (GGML_SYCL_GDN_NORM_GLU_ROT): the DeltaNet layers' ssm_norm(x) * silu(z)
+// then the signed rotation of the output projection. The norm is over a 128-wide value head, which is exactly what one
+// 16-lane sub-group holds (8 elements per lane), so no cross-lane work-group reduction is needed: the sub-group that ends
+// up owning dest head chunk sgi normalizes its own source head, applies the weight, the SWIGLU and the signs, and hands
+// its 1024/8 elements straight to rot_quant_block.
+bool ggml_sycl_t2_gdn_norm_glu_rot(sycl::queue & q, const float * x, const float * w_head, const float * z,
+                                   const float * signs, float eps, float * dst, int64_t M, int64_t K,
+                                   const void * key, int64_t v_rep) {
+    constexpr int N = 1024;
+    if (K % N != 0 || M <= 0 || M > t2_fuse_max_m() || v_rep < 1 || !ggml_sycl_knob("GGML_SYCL_PTQ1_T2_FWHTQ", 1) ||
+        !ggml_sycl_knob("GGML_SYCL_GDN_NORM_GLU_ROT", 1)) {
+        return false;
+    }
+    const int64_t nh = K / 128;  // 128-wide value heads, 8 per rotation block
+    if (nh % 8 != 0 || nh % v_rep != 0) {
+        return false;
+    }
+    int8_t *   Aq;
+    uint16_t * SA;
+    scratch_aq(q, M, K, Aq, SA);
+    const int     lda  = int8dpas::ldsa((int) M);
+    const int64_t nblk = K / N, rows = M * nblk;
+    q.submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<float, 1> sl(sycl::range<1>(N), cgh);
+        cgh.parallel_for(sycl::nd_range<1>(rows * 128, 128), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            const auto    sg   = it.get_sub_group();
+            const int     lane = sg.get_local_linear_id();
+            const int     sgi  = sg.get_group_linear_id();
+            const int64_t r    = it.get_group(0);
+            const int64_t m = r / nblk, kb = r % nblk;
+            const float * sgn = signs + kb * N;
+            // dest head chunk (grouped feature order) and the tiled head it was permuted from
+            const int64_t c_dst = kb * 8 + sgi;
+            const int64_t c_src = v_rep > 1 ? (c_dst / v_rep) + (nh / v_rep) * (c_dst % v_rep) : c_dst;
+            const float * xp    = x + m * K + 128 * c_src;  // x and z: [128, nh, M] tiled, same rows
+            const float * zp    = z + m * K + 128 * c_src;
+            float         v[8], ss = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                v[j] = xp[lane + 16 * j];
+                ss += v[j] * v[j];
+            }
+            ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+            const float inv = sycl::rsqrt(ss * (1.0f / 128.0f) + eps);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int   e = lane + 16 * j;
+                const float g = zp[e];
+                v[j] = (v[j] * inv * w_head[e]) * (g / (1.0f + sycl::exp(-g))) * (1.0f / 32.0f) * sgn[128 * sgi + e];
             }
             rot_quant_block(v, sl.get_multi_ptr<sycl::access::decorated::no>().get(), it, sg, lane, sgi, dst + r * N,
                             Aq + m * K + kb * N, SA, kb * (N / QK), lda, m);

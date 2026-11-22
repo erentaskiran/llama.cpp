@@ -8536,6 +8536,151 @@ static bool ggml_sycl_same_or_disjoint(const ggml_tensor * out, const ggml_tenso
     return po == pi || po + ggml_nbytes(out) <= pi || pi + ggml_nbytes(in) <= po;
 }
 
+// ARC-LAB: the DeltaNet layers' gated norm (RMS_NORM over 128 + MUL(ssm_norm) + SWIGLU(z)) folded into the signed rotation
+// of the ssm_out weight (GGML_SYCL_GDN_NORM_GLU_ROT, default on): the norm, its weight, the SWIGLU, the head permutation
+// the folded weight needs and the Hadamard never materialize, and the kernel hands the rotation to the T2 mat-vec that reads
+// it quantized. Advances i past the fused nodes.
+static bool ggml_sycl_try_gdn_norm_glu_rot(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int & i) {
+    if (!ggml_sycl_knob("GGML_SYCL_GDN_NORM_GLU_ROT", 1)) {
+        return false;
+    }
+    const int     n0   = i;
+    ggml_tensor * norm = cgraph->nodes[n0];
+    if (norm->op != GGML_OP_RMS_NORM || n0 + 6 >= cgraph->n_nodes) {
+        return false;
+    }
+    auto f32c = [](const ggml_tensor * t) { return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t); };
+    // the norm is over one 128-wide value head, and a 1024-point rotation block holds 8 of them
+    const ggml_tensor * x    = norm->src[0];
+    ggml_tensor *       mulw = cgraph->nodes[n0 + 1];
+    ggml_tensor *       glu  = cgraph->nodes[n0 + 2];
+    const ggml_tensor * w    = mulw->src[1];
+    if (!x || norm->ne[0] != 128 || x->ne[0] != 128 || !f32c(x) || mulw->op != GGML_OP_MUL || mulw->src[0] != norm ||
+        !f32c(mulw) || !w || w->ne[0] != 128 || ggml_nrows(w) != 1 || !f32c(w) || glu->op != GGML_OP_GLU ||
+        ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu, 1) != 0 || glu->src[1] != mulw) {
+        return false;
+    }
+    const ggml_tensor * z = glu->src[0];
+    if (!z || !f32c(z) || !ggml_are_same_shape(z, x)) {
+        return false;
+    }
+    const int64_t K = x->ne[0] * x->ne[1], M = x->ne[2] * x->ne[3];
+    if (K % 1024 != 0 || K / 128 < 8 || M <= 0 || x->ne[3] != 1) {
+        return false;
+    }
+    // the GLU output is reshaped to [K, M] first, and to the tiled head order [hd, nk, rep] when the folded weight reads
+    // grouped [hd, rep, nk]: the kernel permutes on load, so the permute and its copy never run
+    if (n0 + 3 >= cgraph->n_nodes || cgraph->nodes[n0 + 3]->op != GGML_OP_RESHAPE ||
+        cgraph->nodes[n0 + 3]->src[0] != glu) {
+        return false;
+    }
+    int64_t       v_rep = 1;
+    int           j     = n0 + 4;
+    ggml_tensor * prev  = cgraph->nodes[n0 + 3];
+    if (j + 3 < cgraph->n_nodes && cgraph->nodes[j + 1]->op == GGML_OP_PERMUTE) {
+        ggml_tensor * rs  = cgraph->nodes[j];
+        ggml_tensor * pm  = cgraph->nodes[j + 1];
+        ggml_tensor * cnt = cgraph->nodes[j + 2];
+        ggml_tensor * rs2 = cgraph->nodes[j + 3];
+        if (rs->op != GGML_OP_RESHAPE || rs->src[0] != prev || pm->src[0] != rs || cnt->op != GGML_OP_CONT ||
+            cnt->src[0] != pm || rs2->op != GGML_OP_RESHAPE || rs2->src[0] != cnt ||
+            ggml_get_op_params_i32(pm, 0) != 0 || ggml_get_op_params_i32(pm, 1) != 2 ||
+            ggml_get_op_params_i32(pm, 2) != 1 || ggml_get_op_params_i32(pm, 3) != 3 || pm->ne[0] != 128 ||
+            pm->ne[1] * pm->ne[2] * 128 != K || pm->ne[1] < 2) {
+            return false;
+        }
+        v_rep = pm->ne[1];
+        prev  = rs2;
+        j += 4;
+    }
+    if (j + 2 >= cgraph->n_nodes) {
+        return false;
+    }
+    ggml_tensor *       ms = cgraph->nodes[j];
+    ggml_tensor *       rs = cgraph->nodes[j + 1];
+    ggml_tensor *       mt = cgraph->nodes[j + 2];
+    const ggml_tensor * sg = ms->src[1];
+    if (ms->op != GGML_OP_MUL || ms->src[0] != prev || !sg || !f32c(sg) || sg->ne[0] != K || ggml_nrows(sg) != 1 ||
+        sg->op != GGML_OP_NONE || rs->op != GGML_OP_RESHAPE || rs->src[0] != ms || mt->op != GGML_OP_MUL_MAT ||
+        mt->src[1] != rs || !mt->src[0] || ggml_get_op_params_i32(mt, 1) != GGML_HINT_SRC0_IS_HADAMARD ||
+        mt->src[0]->ne[0] != 1024 || mt->ne[0] != 1024 || !f32c(mt)) {
+        return false;
+    }
+    const int        out0 = j + 2, cnt = out0 - n0 + 1;
+    std::vector<int>     idx(cnt);
+    std::vector<ggml_op> ops(cnt);
+    for (int k = 0; k < cnt; ++k) {
+        idx[k] = n0 + k;
+        ops[k] = cgraph->nodes[n0 + k]->op;
+    }
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idx.data(), cnt, ops.data(), &out0, 1) ||
+        !ggml_sycl_same_or_disjoint(mt, x) || !ggml_sycl_same_or_disjoint(mt, z)) {
+        return false;
+    }
+    if (!ggml_sycl_t2_gdn_norm_glu_rot(*ctx.stream(), (const float *) x->data, (const float *) w->data,
+                                       (const float *) z->data, (const float *) sg->data,
+                                       ((const float *) norm->op_params)[0], (float *) mt->data, M, K, mt, v_rep)) {
+        return false;
+    }
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        fprintf(stderr, "ggml_sycl: GDN norm+SWIGLU folded into rotation (%s)\n", norm->name);
+    }
+    i = out0;
+    return true;
+}
+
+// ARC-LAB: the full-attention layers' gate (SIGMOID(gate) * attn_out) folded into the signed rotation of the wo weight, the
+// same kernel as GGML_SYCL_GLU_ROT with the sigmoid on its load (GGML_SYCL_ATTN_GATE_ROT, default on). Advances i.
+static bool ggml_sycl_try_attn_gate_rot(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int & i) {
+    if (!ggml_sycl_knob("GGML_SYCL_ATTN_GATE_ROT", 1)) {
+        return false;
+    }
+    ggml_tensor * sig = cgraph->nodes[i];
+    if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || i + 4 >= cgraph->n_nodes) {
+        return false;
+    }
+    auto f32c = [](const ggml_tensor * t) { return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t); };
+    ggml_tensor *       mul  = cgraph->nodes[i + 1];
+    ggml_tensor *       ms   = cgraph->nodes[i + 2];
+    ggml_tensor *       rs   = cgraph->nodes[i + 3];
+    ggml_tensor *       mt   = cgraph->nodes[i + 4];
+    const ggml_tensor * gate = sig->src[0];
+    const ggml_tensor * up   = mul->src[0] == sig ? mul->src[1] : (mul->src[1] == sig ? mul->src[0] : nullptr);
+    const ggml_tensor * sg   = ms->src[1];
+    if (!gate || !f32c(gate) || !up || !f32c(up) || !ggml_are_same_shape(gate, up) || up->ne[3] != 1 ||
+        mul->op != GGML_OP_MUL || (mul->src[0] != sig && mul->src[1] != sig) || ms->op != GGML_OP_MUL ||
+        ms->src[0] != mul || !sg || !f32c(sg) || sg->ne[0] != up->ne[0] || ggml_nrows(sg) != 1 ||
+        sg->op != GGML_OP_NONE || rs->op != GGML_OP_RESHAPE || rs->src[0] != ms || mt->op != GGML_OP_MUL_MAT ||
+        mt->src[1] != rs || !mt->src[0] || ggml_get_op_params_i32(mt, 1) != GGML_HINT_SRC0_IS_HADAMARD ||
+        mt->src[0]->ne[0] != 1024 || mt->ne[0] != 1024 || !f32c(mt)) {
+        return false;
+    }
+    const int        out0 = i + 4;
+    std::vector<int>     idx(5);
+    std::vector<ggml_op> ops(5);
+    for (int k = 0; k < 5; ++k) {
+        idx[k] = i + k;
+        ops[k] = cgraph->nodes[i + k]->op;
+    }
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idx.data(), 5, ops.data(), &out0, 1) ||
+        !ggml_sycl_same_or_disjoint(mt, gate) || !ggml_sycl_same_or_disjoint(mt, up)) {
+        return false;
+    }
+    if (!ggml_sycl_t2_fwht_quant(*ctx.stream(), nullptr, (const float *) sg->data, (float *) mt->data, ggml_nrows(up),
+                                 up->ne[0], mt, (const float *) gate->data, (const float *) up->data, true)) {
+        return false;
+    }
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        fprintf(stderr, "ggml_sycl: attn sigmoid+mul folded into rotation (%s)\n", sig->name);
+    }
+    i = out0;
+    return true;
+}
+
 static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
     ggml_sycl_set_main_device(sycl_ctx->device);
     ggml_sycl_gdn_gather_reset(*sycl_ctx);
@@ -8643,6 +8788,15 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         // attention layers end in the rotation that feeds the T2 mat-vecs; the DeltaNet layers' norm is followed by
         // cache ops first, so there only the ADD folds in.
         if ((node->op == GGML_OP_ADD || node->op == GGML_OP_RMS_NORM) && ggml_sycl_try_add_norm_rot(*sycl_ctx, cgraph, i, done)) {
+            continue;
+        }
+        // ARC-LAB: GDN gated norm RMS_NORM(128) + MUL(ssm_norm) + SWIGLU(z) + head permutation + signed rotation of the
+        // ssm_out weight in one kernel (GGML_SYCL_GDN_NORM_GLU_ROT, default on)
+        if (node->op == GGML_OP_RMS_NORM && ggml_sycl_try_gdn_norm_glu_rot(*sycl_ctx, cgraph, i)) {
+            continue;
+        }
+        // ARC-LAB: full-attention SIGMOID(gate) * attn_out + sign flip + rotation of the wo weight (GGML_SYCL_ATTN_GATE_ROT)
+        if (node->op == GGML_OP_UNARY && ggml_sycl_try_attn_gate_rot(*sycl_ctx, cgraph, i)) {
             continue;
         }
         // ARC-LAB: FFN SWIGLU -> MUL(signs) -> RESHAPE -> FWHT-hint MUL_MAT: the rotation computes silu(gate) * up on its
