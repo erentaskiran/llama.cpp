@@ -408,4 +408,158 @@ struct GemmMT {
     }
 };
 
+// ---------------------------------------------------------------------------
+// ARC-LAB (GGML_SYCL_T2_GEMM_GLU): large-M GEMM with the SWIGLU epilogue folded in. A sub-group computes the same
+// 8 x 64 tile as GemmMT<..., 8, 64/128, ...> split into NB gate columns and NB up columns: the gate weights of
+// columns n0 .. n0 + MT_N - 1 and the up weights of the same columns, so it keeps 2 * MB * NB float8 accumulators
+// (8 for MT_M = 8, MT_N = 64, i.e. exactly the 256-GRF budget of GemmMT<..., 8, 128, 8, 2>), loads its A (and SA)
+// block ONCE per 128-group, and writes silu(gate) * up - one tensor instead of gate, up and the GLU kernel.
+// The B / SB payloads are the only extra registers (4 more per K step, the accumulators are the same 8).
+template <bool BF16, int QMODE, int MT_M, int MT_N, int WG_M, int WG_N, int POSTOP, bool F32>
+struct GemmMT_SwiGLU {
+    const unsigned short * A;
+    const signed char *    Aq;
+    const unsigned short * SA;
+    const unsigned *       Bg;   // gate codes [K/16, N]
+    const unsigned short * SBg;  // gate scales [K/GS, N]
+    const unsigned *       Bu;   // up codes, same N, K
+    const unsigned short * SBu;
+    float *                C;    // fp32 [M, N]: silu(gate) * up
+    int M, N, K;
+
+    using D = dt<BF16>;
+    // MB row blocks of 8, NB column blocks of 16 per matrix (gate and up share the same columns)
+    static constexpr int MB = MT_M / 8, NB = MT_N / 16, WG = 16 * WG_M * WG_N;
+    static_assert(POSTOP == 0 && F32, "the SWIGLU epilogue writes its own fp32 value");
+
+    void operator()(sycl::nd_item<2> it) const {
+        const auto sgp = it.get_sub_group();
+        const int  sg  = sgp.get_group_linear_id();
+        const int  m0 = ((int) it.get_group(0) * WG_M + sg / WG_N) * MT_M;
+        const int  n0 = ((int) it.get_group(1) * WG_N + sg % WG_N) * MT_N;
+        const surf sbg(Bg, N * 4, K / 16, N * 4), ssbg(SBg, N * 2, K / GS, N * 2);
+        const surf sbu(Bu, N * 4, K / 16, N * 4), ssbu(SBu, N * 2, K / GS, N * 2);
+        // lane l gets SA[s, m + l] (pad columns past M are junk)
+        const surf ssa(SA, ldsa(M) * 2, K / GS, ldsa(M) * 2);
+
+        float8 g[MB][NB], u[MB][NB];
+#pragma unroll
+        for (int i = 0; i < MB; ++i)
+#pragma unroll
+            for (int j = 0; j < NB; ++j) {
+                g[i][j] = 0.0f;
+                u[i][j] = 0.0f;
+            }
+
+        unsigned pbg = pl2d<b32_16x8>(sbg, n0, 0), pbu = pl2d<b32_16x8>(sbu, n0, 0),
+                 pb2g = pl2d<b16_32x1>(ssbg, n0, 0), pb1g = pl2d<b16_16x1>(ssbg, n0, 0),
+                 pb2u = pl2d<b16_32x1>(ssbu, n0, 0), pb1u = pl2d<b16_16x1>(ssbu, n0, 0),
+                 psa = pl2d<b16_16x1>(ssa, m0, 0), pq;
+        if constexpr (QMODE == 0) pq = pl2d<b16_2x16x8>(surf(Aq, K, M, K), 0, m0);
+        else pq = pl2d<b32_16x8>(surf(A, K * 2, M, K * 2), 0, m0);
+
+        for (int s = 0; s < K / GS; ++s) {
+            pl2d_y(psa, s);
+            pl2d_x(pq, s * GS / 2);
+            unsigned short sar[MB];
+            std::conditional_t<QMODE == 0, ushort16[2], uint8[4]> ar[MB];
+            auto load_a = [&](auto ii) {
+                constexpr int I = decltype(ii)::value;
+                sar[I] = rd2d<b16_16x1, 8 * I, 0, unsigned short>(psa);
+                if constexpr (QMODE == 0)
+                    static_for<2>([&](auto h) { ar[I][h] = rd2d<b16_2x16x8, 32 * decltype(h)::value, 8 * I, ushort16>(pq); });
+                else
+                    static_for<4>([&](auto c) { ar[I][c] = rd2d<b32_16x8, 16 * decltype(c)::value, 8 * I, uint8>(pq); });
+            };
+            load_a(std::integral_constant<int, 0>{});
+            uint8 wg[NB], wu[NB];
+            float sbg_v[NB], sbu_v[NB];
+            pl2d_y(pbg, s * 8);
+            pl2d_y(pbu, s * 8);
+            static_for<NB>([&](auto j) { wg[j] = rd2d<b32_16x8, 16 * decltype(j)::value, 0, uint8>(pbg); });
+            static_for<NB>([&](auto j) { wu[j] = rd2d<b32_16x8, 16 * decltype(j)::value, 0, uint8>(pbu); });
+            ushort2 sbrg[(NB + 1) / 2], sdru[(NB + 1) / 2];
+            pl2d_y(pb2g, s);
+            pl2d_y(pb1g, s);
+            pl2d_y(pb2u, s);
+            pl2d_y(pb1u, s);
+            static_for<(NB + 1) / 2>([&](auto h) {
+                constexpr int J = 2 * decltype(h)::value;
+                if constexpr (J + 1 < NB) {
+                    sbrg[h] = rd2d<b16_32x1, 16 * J, 0, ushort2>(pb2g);
+                    sdru[h] = rd2d<b16_32x1, 16 * J, 0, ushort2>(pb2u);
+                } else {
+                    sbrg[h] = ushort2{ rd2d<b16_16x1, 16 * J, 0, unsigned short>(pb1g), 0 };
+                    sdru[h] = ushort2{ rd2d<b16_16x1, 16 * J, 0, unsigned short>(pb1u), 0 };
+                }
+            });
+#pragma unroll
+            for (int j = 0; j < NB; ++j) {
+                sbg_v[j] = D::tof(sbrg[j / 2][j % 2]);
+                sbu_v[j] = D::tof(sdru[j / 2][j % 2]);
+            }
+            static_for<MB>([&](auto ii) {
+                constexpr int I = decltype(ii)::value;
+                if constexpr (I + 1 < MB) load_a(std::integral_constant<int, I + 1>{});
+                short8 aq[4];
+                float  inv[8];
+                const float sal = D::tof(sar[I]);
+                if constexpr (QMODE == 0) {
+#pragma unroll
+                    for (int h = 0; h < 2; ++h)
+#pragma unroll
+                        for (int r = 0; r < 8; ++r) {
+                            aq[2 * h][r]     = (short) ar[I][h][r];
+                            aq[2 * h + 1][r] = (short) ar[I][h][8 + r];
+                        }
+                } else {
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) aq[c] = quant8x32<BF16>(ar[I][c], sal);
+                }
+                const float invl = sycl::native::recip(sal);
+#pragma unroll
+                for (int r = 0; r < 8; ++r) inv[r] = sycl::group_broadcast(sgp, invl, r);
+#pragma unroll
+                for (int j = 0; j < NB; ++j) {
+                    // the same A block feeds the gate and the up column: the int8 dot runs twice, A is loaded once
+                    int8 ig = dpas_s2s8_z(aq[0], int2{ (int) wg[j][0], (int) wg[j][1] });
+                    int8 iu = dpas_s2s8_z(aq[0], int2{ (int) wu[j][0], (int) wu[j][1] });
+#pragma unroll
+                    for (int c = 1; c < 4; ++c) {
+                        ig = dpas_s2s8(aq[c], int2{ (int) wg[j][2 * c], (int) wg[j][2 * c + 1] }, ig);
+                        iu = dpas_s2s8(aq[c], int2{ (int) wu[j][2 * c], (int) wu[j][2 * c + 1] }, iu);
+                    }
+                    const float8 fg = __builtin_convertvector(ig, float8);
+                    const float8 fu = __builtin_convertvector(iu, float8);
+#pragma unroll
+                    for (int r = 0; r < 8; ++r) {
+                        g[I][j][r] += fg[r] * (sbg_v[j] * inv[r]);
+                        u[I][j][r] += fu[r] * (sbu_v[j] * inv[r]);
+                    }
+                }
+            });
+        }
+
+        // silu(gate) * up, stored as one M x N tile with the same 2D block store GemmMT uses (clipped to M and N)
+#pragma unroll
+        for (int i = 0; i < MB; ++i) {
+#pragma unroll
+            for (int j = 0; j < NB; ++j) {
+                float8 y;
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const float gv = g[i][j][r];
+                    y[r]           = (gv / (1.0f + sycl::exp(-gv))) * u[i][j][r];
+                }
+                wr_32b_8r16(surf(C, N * 4, M, N * 4), n0 + 16 * j, m0 + 8 * i, __builtin_bit_cast(uint8, y));
+            }
+        }
+    }
+
+    auto get(syclex::properties_tag) const {
+        return syclex::properties{syclex::sub_group_size<16>, syclex::work_group_size<1, WG>,
+                intelex::grf_size<256>};
+    }
+};
+
 }  // namespace int8dpas

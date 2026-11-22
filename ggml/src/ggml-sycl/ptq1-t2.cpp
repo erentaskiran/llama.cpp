@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <atomic>
+#include <climits>
 #include <mutex>
 #include <vector>
 
@@ -258,6 +259,19 @@ void gemm_tile(sycl::queue & q, const int8_t * Aq, const uint16_t * SA, const ui
     q.parallel_for(sycl::nd_range<2>(global, local),
                    int8dpas::GemmMT<false, 0, MT_M, MT_N, WG_M, WG_N, 0, true>{
                        nullptr, (const signed char *) Aq, SA, B, SB, C, epi, M, N, K });
+}
+
+// GGML_SYCL_T2_GEMM_GLU: the gate weight and the up weight of the SAME columns in one GemmMT_SwiGLU (8 x 64 tile, 4 gate
+// + 4 up column blocks = the 8 float8 accumulators of GemmMT<8, 128, 8, 2>): Aq/SA are read once per 128-group.
+void gemm_glu(sycl::queue & q, const int8_t * Aq, const uint16_t * SA, const uint32_t * Bg, const uint16_t * SBg,
+              const uint32_t * Bu, const uint16_t * SBu, float * C, int M, int N, int K) {
+    constexpr int MT_M = 8, MT_N = 64, WG_M = 8, WG_N = 2;
+    const size_t    tm = MT_M * WG_M, tn = MT_N * WG_N;
+    const sycl::range<2> local(1, 16 * WG_M * WG_N);
+    const sycl::range<2> global((M + tm - 1) / tm, (N + tn - 1) / tn * local[1]);
+    q.parallel_for(sycl::nd_range<2>(global, local),
+                   int8dpas::GemmMT_SwiGLU<false, 0, MT_M, MT_N, WG_M, WG_N, 0, true>{
+                       nullptr, (const signed char *) Aq, SA, Bg, SBg, Bu, SBu, C, M, N, K });
 }
 
 // ARC-LAB lab knob GGML_SYCL_PTQ1_T2_TILE = index into TernSYCL's large-M tile table (mt_m, mt_n, wg_m, wg_n):
@@ -552,6 +566,7 @@ namespace {
 // one 1024 block of the rotation, already loaded and signed: v[j] = element lane + 16 j + 128 sgi (sgi = sub-group 0..7 of
 // the block's 128 lanes), s = the block's 1024 floats of SLM. Writes the rotated block to dst (1024 floats) and its 8
 // quant groups to Aq (1024 int8) + SA (column m, groups g0..g0+7). Butterflies in fwht.cpp's order (h = 1, 2, 4 ... 512).
+// dst == nullptr skips the fp32 store (GGML_SYCL_T2_SKIP_ROT_STORE: no node in the graph reads it).
 // Every lane of the work-group must call it (barriers).
 template <typename Item>
 inline void rot_quant_block(float (&v)[8], float * s, const Item & it, const sycl::sub_group & sg, int lane, int sgi,
@@ -601,7 +616,9 @@ inline void rot_quant_block(float (&v)[8], float * s, const Item & it, const syc
     for (int j = 0; j < 8; ++j) {
         v[j] = s[lane + 16 * j + 128 * sgi];
         mx   = sycl::fmax(mx, sycl::fabs(v[j]));
-        dst[lane + 16 * j + 128 * sgi] = v[j];
+        if (dst) {
+            dst[lane + 16 * j + 128 * sgi] = v[j];
+        }
     }
     mx                  = sycl::reduce_over_group(sg, mx, sycl::maximum<float>());
     const sycl::half sh = sycl::half(127.0f / sycl::fmax(mx, int8dpas::EPS));
@@ -628,7 +645,8 @@ static int t2_fuse_max_m() {
 // that also quantizes its output for the T2 mat-vecs which read it next: one 128-lane work-group per 1024 block where
 // fwht.cpp gives a block one 16-lane sub-group (5 sub-groups in all for a decode token), and no quant_a launch after it.
 bool ggml_sycl_t2_fwht_quant(sycl::queue & q, const float * x, const float * signs, float * dst, int64_t M, int64_t K,
-                             const void * key, const float * glu_g, const float * glu_u, bool sigmoid_gate) {
+                             const void * key, const float * glu_g, const float * glu_u, bool sigmoid_gate,
+                             bool skip_store) {
     constexpr int N = 1024;
     if (K % N != 0 || M <= 0 || M > t2_fuse_max_m() || !ggml_sycl_knob("GGML_SYCL_PTQ1_T2_FWHTQ", 1)) {
         return false;
@@ -675,8 +693,8 @@ bool ggml_sycl_t2_fwht_quant(sycl::queue & q, const float * x, const float * sig
                     v[j]        = src[e] * (1.0f / 32.0f) * sgn[e];
                 }
             }
-            rot_quant_block(v, sl.get_multi_ptr<sycl::access::decorated::no>().get(), it, sg, lane, sgi, dst + r * N,
-                            Aq + m * K + kb * N, SA, kb * (N / QK), lda, m);
+            rot_quant_block(v, sl.get_multi_ptr<sycl::access::decorated::no>().get(), it, sg, lane, sgi,
+                            skip_store ? nullptr : dst + r * N, Aq + m * K + kb * N, SA, kb * (N / QK), lda, m);
         });
     });
     g_quant_have = quant_key{ key, dst, K, M, K, g_graph.load() };
@@ -690,7 +708,7 @@ bool ggml_sycl_t2_fwht_quant(sycl::queue & q, const float * x, const float * sig
 // its 1024/8 elements straight to rot_quant_block.
 bool ggml_sycl_t2_gdn_norm_glu_rot(sycl::queue & q, const float * x, const float * w_head, const float * z,
                                    const float * signs, float eps, float * dst, int64_t M, int64_t K,
-                                   const void * key, int64_t v_rep) {
+                                   const void * key, int64_t v_rep, bool skip_store) {
     constexpr int N = 1024;
     if (K % N != 0 || M <= 0 || M > t2_fuse_max_m() || v_rep < 1 || !ggml_sycl_knob("GGML_SYCL_PTQ1_T2_FWHTQ", 1) ||
         !ggml_sycl_knob("GGML_SYCL_GDN_NORM_GLU_ROT", 1)) {
@@ -733,8 +751,8 @@ bool ggml_sycl_t2_gdn_norm_glu_rot(sycl::queue & q, const float * x, const float
                 const float g = zp[e];
                 v[j] = (v[j] * inv * w_head[e]) * (g / (1.0f + sycl::exp(-g))) * (1.0f / 32.0f) * sgn[128 * sgi + e];
             }
-            rot_quant_block(v, sl.get_multi_ptr<sycl::access::decorated::no>().get(), it, sg, lane, sgi, dst + r * N,
-                            Aq + m * K + kb * N, SA, kb * (N / QK), lda, m);
+            rot_quant_block(v, sl.get_multi_ptr<sycl::access::decorated::no>().get(), it, sg, lane, sgi,
+                            skip_store ? nullptr : dst + r * N, Aq + m * K + kb * N, SA, kb * (N / QK), lda, m);
         });
     });
     g_quant_have = quant_key{ key, dst, K, M, K, g_graph.load() };
@@ -746,7 +764,7 @@ bool ggml_sycl_t2_gdn_norm_glu_rot(sycl::queue & q, const float * x, const float
 // (a work-group barrier), so outputs may reuse an input's memory within a token; the caller checks across tokens.
 bool ggml_sycl_t2_add_norm_rot(sycl::queue & q, const float * a, const float * b, float * add_out, const float * w,
                                float eps, float * normed, const float * signs, float * mm, int64_t M, int64_t K,
-                               const void * key) {
+                               const void * key, bool skip_store) {
     constexpr int N = 1024;
     if (K % N != 0 || K > 8 * N || M <= 0 || M > t2_fuse_max_m() || !ggml_sycl_knob("GGML_SYCL_PTQ1_T2_NORMQ", 1)) {
         return false;
@@ -794,7 +812,7 @@ bool ggml_sycl_t2_add_norm_rot(sycl::queue & q, const float * a, const float * b
             }
             if (rot) {
                 rot_quant_block(v, sl.get_multi_ptr<sycl::access::decorated::no>().get() + kb * N, it, sg, lane, sgi,
-                                mm + base, Aq + base, SA, (int64_t) kb * (N / QK), lda, m);
+                                skip_store ? nullptr : mm + base, Aq + base, SA, (int64_t) kb * (N / QK), lda, m);
             }
         });
     });
@@ -879,6 +897,30 @@ bool ggml_sycl_t2_mul_mat_multi(sycl::queue & q, int nm, const void * const * w,
     return true;
 }
 
+// GGML_SYCL_T2_GEMM_GLU: dst [M, N] = silu(gate) * up for the two T2 weights on the same activations, in one launch.
+// Same activation cache as ggml_sycl_t2_mul_mat: after a rotation (add_norm_rot / fwht_quant) it is already int8.
+bool ggml_sycl_t2_mul_mat_glu(sycl::queue & q, const void * w_gate, const void * w_up, const float * x, int64_t x_stride,
+                              float * dst, int64_t M, int64_t N, int64_t K, const void * x_key) {
+    if (M <= ggml_sycl_knob("GGML_SYCL_PTQ1_T2_GEMV_MAX", 8) || !ggml_sycl_knob("GGML_SYCL_T2_GEMM_GLU", 1) ||
+        N % 16 != 0 || K % QK != 0 || M > INT_MAX || K > INT_MAX || N > INT_MAX) {
+        return false;
+    }
+    int8_t *   Aq;
+    uint16_t * SA;
+    scratch_aq(q, M, K, Aq, SA);
+    const quant_key want{ x_key, x, x_stride, M, K, g_graph.load() };
+    if (!x_key || !ggml_sycl_knob("GGML_SYCL_PTQ1_T2_QCACHE", 1) || !(g_quant_have == want)) {
+        quant_a(q, x, x_stride, M, K, Aq, SA, QK);
+        g_quant_have = x_key ? want : quant_key{};
+    }
+    const uint32_t * Bg  = (const uint32_t *) w_gate;
+    const uint16_t * SBg = (const uint16_t *) ((const char *) w_gate + (size_t) (K / 16) * N * 4);
+    const uint32_t * Bu  = (const uint32_t *) w_up;
+    const uint16_t * SBu = (const uint16_t *) ((const char *) w_up + (size_t) (K / 16) * N * 4);
+    gemm_glu(q, Aq, SA, Bg, SBg, Bu, SBu, dst, (int) M, (int) N, (int) K);
+    return true;
+}
+
 namespace {
 // run every kernel once on a tiny problem while the model loads (the first weight repack happens in the warm-up
 // decode): the JIT of GemmMT alone took ~35 s at the first prompt otherwise
@@ -905,6 +947,18 @@ void t2_precompile(sycl::queue & q) {
         gemv<2, 2, 4>(q, aq, sa, B, SB, d, 2, N, K);
         gemv<4, 2, 4>(q, aq, sa, B, SB, d, 4, N, K);
         gemv<8, 2, 4>(q, aq, sa, B, SB, d, 8, N, K);
+    }
+    if (ggml_sycl_knob("GGML_SYCL_T2_GEMM_GLU", 1)) {  // compile the SWIGLU GEMM now, not at the first prompt
+        constexpr int KG = 128, NG = 128, MG = 16;
+        char *  wg = (char *) sycl::malloc_device(ggml_sycl_t2_bytes(KG, NG), q);
+        float * dg = sycl::malloc_device<float>(MG * NG, q);
+        q.memset(wg, 0, ggml_sycl_t2_bytes(KG, NG));
+        const uint32_t * Bg  = (const uint32_t *) wg;
+        const uint16_t * SBg = (const uint16_t *) (wg + (KG / 16) * NG * 4);
+        gemm_glu(q, aq, sa, Bg, SBg, Bg, SBg, dg, MG, NG, KG);
+        q.wait();
+        sycl::free(wg, q);
+        sycl::free(dg, q);
     }
     if (t2_tuned_on()) {  // GGML_SYCL_PTQ1_T2_TUNED: JIT the table's tiles now, not at the first verify
         for (const t2_tuned_kernel & t : t2_tuned_kernels()) {

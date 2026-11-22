@@ -5912,6 +5912,108 @@ static bool ggml_sycl_t2_tensor(const ggml_tensor * w) {
     return extra->optimized_feature.t2 || ggml_sycl_t2_wants(w->name, w->ne[0], w->ne[1]);
 }
 
+// ARC-LAB: GGML_SYCL_T2_W8A8_MIN, the smallest batch served by oneDNN's int8 GEMM instead of the T2 kernels (0 = off)
+static int64_t ggml_sycl_t2_w8a8_min() {
+    static const int64_t w8a8_env = getenv("GGML_SYCL_T2_W8A8_MIN") ? atoll(getenv("GGML_SYCL_T2_W8A8_MIN")) : 0;
+    return ggml_sycl_knob("GGML_SYCL_T2_W8A8_MIN", (int) w8a8_env);
+}
+
+// ARC-LAB: true when nothing in this graph ever reads the fp32 output of the rotation mm (a FWHT-hint MUL_MAT):
+// every consumer of mm is a T2 MUL_MAT that reads the int8 activations the rotation already quantized (the same
+// g_quant_have entry), and no node between mm and the last of those consumers replaces that entry. Then the rotation
+// kernel can skip its fp32 store (GGML_SYCL_T2_SKIP_ROT_STORE, default on; needs the quantize cache).
+static bool ggml_sycl_t2_can_skip_rot_store(const ggml_cgraph * cgraph, int mm_idx, int fill_end = -1) {
+    if (!ggml_sycl_knob("GGML_SYCL_T2_SKIP_ROT_STORE", 1) || !ggml_sycl_knob("GGML_SYCL_PTQ1_T2_QCACHE", 1) ||
+        g_ggml_sycl_enable_graph) {
+        return false;
+    }
+    if (mm_idx < 0 || mm_idx >= cgraph->n_nodes - 1) {
+        return false;
+    }
+    const ggml_tensor * mm = cgraph->nodes[mm_idx];
+    if (mm->flags & GGML_TENSOR_FLAG_OUTPUT) {
+        return false;
+    }
+    const int64_t w8a8_min = ggml_sycl_t2_w8a8_min();
+    // mm and the views of it (same buffer, same size) carry the same floats
+    std::vector<const ggml_tensor *> alias{ mm };
+    auto is_alias = [&](const ggml_tensor * t) {
+        for (const ggml_tensor * a : alias) {
+            if (a == t) {
+                return true;
+            }
+        }
+        return false;
+    };
+    auto is_view_of_mm = [&](const ggml_tensor * t) {
+        return t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW || t->op == GGML_OP_TRANSPOSE ||
+               t->op == GGML_OP_PERMUTE;
+    };
+    int last = -1, ncons = 0;
+    for (int j = mm_idx + 1; j < cgraph->n_nodes; ++j) {
+        const ggml_tensor * nk = cgraph->nodes[j];
+        bool reads = false;
+        for (int t = 0; t < GGML_MAX_SRC; ++t) {
+            reads = reads || (nk->src[t] != nullptr && is_alias(nk->src[t]));
+        }
+        if (!reads) {
+            continue;
+        }
+        // a view of mm carries the same floats only when it covers the whole buffer; any other view reads the output
+        if (is_view_of_mm(nk)) {
+            if ((nk->flags & GGML_TENSOR_FLAG_OUTPUT) || nk->data != mm->data || ggml_nbytes(nk) != ggml_nbytes(mm)) {
+                return false;
+            }
+            alias.push_back(nk);
+            continue;
+        }
+        // a reader must be a T2 MUL_MAT served from the int8 cache: not oneDNN w8a8 (it reads the fp32 tensor)
+        if (nk->op != GGML_OP_MUL_MAT || nk->src[1] == nullptr || !is_alias(nk->src[1]) ||
+            !ggml_sycl_t2_tensor(nk->src[0])) {
+            return false;
+        }
+        const int64_t M = nk->src[1]->ne[1] * nk->src[1]->ne[2];
+        if (w8a8_min > 0 && M >= w8a8_min) {
+            return false;
+        }
+        last = j;
+        ++ncons;
+    }
+    if (ncons == 0) {
+        return false;
+    }
+    // a node between cache fill and the last consumer that quantizes a different activation evicts this mm's cache entry
+    const int scan_from = fill_end >= 0 ? fill_end + 1 : mm_idx + 1;
+    for (int j = scan_from; j < last; ++j) {
+        if (fill_end >= 0 && j >= mm_idx - 2 && j <= mm_idx) {
+            continue;  // ms_far..ms_far+2 are marked done and skipped by the main loop
+        }
+        const ggml_tensor * nk = cgraph->nodes[j];
+        if (nk->op == GGML_OP_RMS_NORM || nk->op == GGML_OP_GLU || nk->op == GGML_OP_ADD || nk->op == GGML_OP_MUL ||
+            nk->op == GGML_OP_UNARY) {
+            return false;
+        }
+        if (nk->op == GGML_OP_MUL_MAT && ggml_sycl_t2_tensor(nk->src[0]) && nk->src[1] != nullptr &&
+            !is_alias(nk->src[1])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// the rotation site's decision: skip the fp32 store, and say so once when it first happens
+static bool ggml_sycl_t2_skip_rot_store(const ggml_cgraph * cgraph, int mm_idx, int fill_end = -1) {
+    const bool skip = ggml_sycl_t2_can_skip_rot_store(cgraph, mm_idx, fill_end);
+    if (skip) {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            fprintf(stderr, "ggml_sycl: skipped dead rotated F32 store (%s)\n", cgraph->nodes[mm_idx]->name);
+        }
+    }
+    return skip;
+}
+
 static bool ggml_sycl_t2_mul_mat_try(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
                                      ggml_tensor * dst) {
     if (!ggml_sycl_t2_tensor(src0)) {
@@ -5934,8 +6036,7 @@ static bool ggml_sycl_t2_mul_mat_try(ggml_backend_sycl_context & ctx, const ggml
     // tokens: ne[1] x ne[2] rows of K floats (row stride nb[1]; planes back to back)
     const int64_t M = src1->ne[1] * src1->ne[2];
     // ARC-LAB: large prompt batches through oneDNN's int8 GEMM (faster than GemmMT there), GGML_SYCL_T2_W8A8_MIN (0 = off)
-    static const int64_t w8a8_env = getenv("GGML_SYCL_T2_W8A8_MIN") ? atoll(getenv("GGML_SYCL_T2_W8A8_MIN")) : 0;
-    const int64_t        w8a8_min = ggml_sycl_knob("GGML_SYCL_T2_W8A8_MIN", (int) w8a8_env);
+    const int64_t        w8a8_min = ggml_sycl_t2_w8a8_min();
     if (w8a8_min > 0 && M >= w8a8_min && g_ggml_sycl_enable_dnn && src1->nb[1] == (size_t) K * sizeof(float) &&
         ggml_sycl_w8a8_mul_mat_t2(ctx, src0->data, (const float *) src1->data, K, (float *) dst->data, N, M, K, stream)) {
         return true;
@@ -8179,9 +8280,11 @@ static bool ggml_sycl_try_add_norm_rot(ggml_backend_sycl_context & ctx, ggml_cgr
     }
     float eps;
     memcpy(&eps, norm->op_params, sizeof(float));
+    // GGML_SYCL_T2_SKIP_ROT_STORE: no node in the graph reads the rotation's fp32 output, so do not write it
+    const bool skip_rot = mm && ggml_sycl_t2_skip_rot_store(cgraph, last, ms_far >= 0 ? in + 1 : -1);
     if (!ggml_sycl_t2_add_norm_rot(*ctx.stream(), add ? (const float *) add->src[0]->data : (const float *) x->data,
                                    add ? (const float *) add->src[1]->data : nullptr, add_out, (const float *) w->data, eps,
-                                   normed, signs, mm ? (float *) mm->data : nullptr, M, K, mm)) {
+                                   normed, signs, mm ? (float *) mm->data : nullptr, M, K, mm, skip_rot)) {
         return false;
     }
     static bool fired_logged = false;
@@ -8389,6 +8492,88 @@ static bool ggml_sycl_try_conv_chain(ggml_backend_sycl_context & ctx, ggml_cgrap
                       (long long) C, (long long) dc, (long long) H, (long long) S);
     }
     GGML_UNUSED(iv);
+    return true;
+}
+
+// ARC-LAB: the FFN's two gate/up MUL_MATs plus their GLU in ONE GemmMT_SwiGLU launch (GGML_SYCL_T2_GEMM_GLU, default on,
+// prefill only). The T2 activations are quantized once for both weights, silu(gate) * up is applied in the kernel's
+// registers, and only the GLU output is written; the rotation that follows then reads one tensor instead of gate and up.
+// Advances i past the two MUL_MATs; the GLU node is marked done because its output is already in glu->data.
+static bool ggml_sycl_try_t2_gemm_glu(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int & i,
+                                      std::vector<uint8_t> & done) {
+    if (!ggml_sycl_knob("GGML_SYCL_T2_GEMM_GLU", 1) || i + 2 >= cgraph->n_nodes) {
+        return false;
+    }
+    ggml_tensor * m0  = cgraph->nodes[i];
+    ggml_tensor * m1  = cgraph->nodes[i + 1];
+    ggml_tensor * glu = cgraph->nodes[i + 2];
+    if (m0->op != GGML_OP_MUL_MAT || m1->op != GGML_OP_MUL_MAT || glu->op != GGML_OP_GLU || done[i] || done[i + 1] ||
+        done[i + 2] || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu, 1) != 0) {
+        return false;
+    }
+    // the graph may emit the gate first or the up first: the GLU's src[0] is the side that goes through silu
+    if (!((glu->src[0] == m0 && glu->src[1] == m1) || (glu->src[0] == m1 && glu->src[1] == m0)) || m0->src[1] != m1->src[1]) {
+        return false;
+    }
+    const ggml_tensor * w_gate = glu->src[0] == m0 ? m0->src[0] : m1->src[0];
+    const ggml_tensor * w_up   = glu->src[0] == m0 ? m1->src[0] : m0->src[0];
+    if (!w_gate || !w_up || !ggml_sycl_t2_tensor(w_gate) || !ggml_sycl_t2_tensor(w_up)) {
+        return false;
+    }
+    // both weights must already be repacked (the single MUL_MAT path repacks on first use; leave it to that pass)
+    auto repacked = [](const ggml_tensor * w) {
+        return static_cast<const ggml_tensor_extra_gpu *>(w->extra)->optimized_feature.t2;
+    };
+    if (!repacked(w_gate) || !repacked(w_up)) {
+        return false;
+    }
+    auto f32c = [](const ggml_tensor * t) { return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t); };
+    const ggml_tensor * x = m0->src[1];
+    const int64_t       K = w_gate->ne[0], N = w_gate->ne[1];
+    if (w_up->ne[0] != K || w_up->ne[1] != N || K % 128 != 0 || N % 16 != 0) {
+        return false;
+    }
+    if (!f32c(x) || x->ne[0] != K || x->ne[3] != 1 || x->nb[0] != sizeof(float) ||
+        (x->ne[2] != 1 && x->nb[2] != x->ne[1] * x->nb[1])) {
+        return false;
+    }
+    const int64_t M = x->ne[1] * x->ne[2];
+    if (M <= ggml_sycl_knob("GGML_SYCL_PTQ1_T2_GEMV_MAX", 8) || ggml_sycl_knob("GGML_SYCL_PTQ1_T2_GEMM_OFF", 0) != 0) {
+        return false;
+    }
+    const int64_t w8a8_min = ggml_sycl_t2_w8a8_min();
+    if (w8a8_min > 0 && M >= w8a8_min) {
+        return false;  // oneDNN w8a8 reads the fp32 activations and both weights itself
+    }
+    if (!f32c(glu) || glu->ne[0] != N || ggml_nrows(glu) != M) {
+        return false;
+    }
+    const ggml_op gops[3] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU };
+    const int    gidx[3] = { i, i + 1, i + 2 };
+    const int    gout[1] = { i + 2 };
+    if (!ggml_can_fuse_subgraph_ext(cgraph, gidx, 3, gops, gout, 1)) {
+        return false;
+    }
+    {   // every work-group reads all of x: the GLU output must not land on the activations
+        const char * po = (const char *) glu->data, * pi = (const char *) x->data;
+        if (po != pi && po < pi + ggml_nbytes(x) && pi < po + ggml_nbytes(glu)) {
+            return false;
+        }
+    }
+    if (!ggml_sycl_t2_mul_mat_glu(*ctx.stream(), w_gate->data, w_up->data, (const float *) x->data,
+                                  x->nb[1] / sizeof(float), (float *) glu->data, M, N, K,
+                                  x->view_src && x->view_offs == 0 ? x->view_src : x)) {
+        return false;
+    }
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        fprintf(stderr, "ggml_sycl: fused T2 GemmMT_SwiGLU (%s)\n", glu->name);
+    }
+    done[i]     = 1;
+    done[i + 1] = 1;
+    done[i + 2] = 1;  // written by the fused kernel; nothing copies it anywhere
+    i += 2;
     return true;
 }
 
@@ -8619,7 +8804,8 @@ static bool ggml_sycl_try_gdn_norm_glu_rot(ggml_backend_sycl_context & ctx, ggml
     }
     if (!ggml_sycl_t2_gdn_norm_glu_rot(*ctx.stream(), (const float *) x->data, (const float *) w->data,
                                        (const float *) z->data, (const float *) sg->data,
-                                       ((const float *) norm->op_params)[0], (float *) mt->data, M, K, mt, v_rep)) {
+                                       ((const float *) norm->op_params)[0], (float *) mt->data, M, K, mt, v_rep,
+                                       ggml_sycl_t2_skip_rot_store(cgraph, out0))) {
         return false;
     }
     static bool logged = false;
@@ -8669,7 +8855,8 @@ static bool ggml_sycl_try_attn_gate_rot(ggml_backend_sycl_context & ctx, ggml_cg
         return false;
     }
     if (!ggml_sycl_t2_fwht_quant(*ctx.stream(), nullptr, (const float *) sg->data, (float *) mt->data, ggml_nrows(up),
-                                 up->ne[0], mt, (const float *) gate->data, (const float *) up->data, true)) {
+                                 up->ne[0], mt, (const float *) gate->data, (const float *) up->data, true,
+                                 ggml_sycl_t2_skip_rot_store(cgraph, out0))) {
         return false;
     }
     static bool logged = false;
@@ -8780,6 +8967,10 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         if (node->op == GGML_OP_MUL_MAT && ggml_sycl_try_dn_gates(*sycl_ctx, cgraph, i)) {
             continue;
         }
+        // ARC-LAB: FFN gate/up MUL_MAT pair + GLU in one GemmMT_SwiGLU launch (GGML_SYCL_T2_GEMM_GLU)
+        if (node->op == GGML_OP_MUL_MAT && ggml_sycl_try_t2_gemm_glu(*sycl_ctx, cgraph, i, done)) {
+            continue;
+        }
         if (node->op == GGML_OP_CONCAT && ggml_sycl_try_conv_chain(*sycl_ctx, cgraph, i, done)) {
             continue;
         }
@@ -8822,7 +9013,8 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                 ggml_can_fuse_subgraph_ext(cgraph, gidx, 4, gops, gout, 1) &&
                 ggml_sycl_same_or_disjoint(mt, g) && ggml_sycl_same_or_disjoint(mt, u) &&
                 ggml_sycl_t2_fwht_quant(*sycl_ctx->stream(), nullptr, (const float *) sg->data, (float *) mt->data,
-                                        ggml_nrows(g), g->ne[0], mt, (const float *) g->data, (const float *) u->data)) {
+                                        ggml_nrows(g), g->ne[0], mt, (const float *) g->data, (const float *) u->data,
+                                        false, ggml_sycl_t2_skip_rot_store(cgraph, i + 3))) {
                 static bool glu_logged = false;
                 if (!glu_logged) {
                     glu_logged = true;
@@ -8850,7 +9042,8 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             if (pattern_ok && x->type == GGML_TYPE_F32 && mm->src[0]->ne[0] == 1024 && x->ne[3] == 1 &&
                 ggml_is_contiguous(mm) &&
                 ggml_sycl_t2_fwht_quant(*sycl_ctx->stream(), (const float *) x->data, (const float *) signs->data,
-                                        (float *) mm->data, ggml_nrows(x), x->ne[0], mm)) {
+                                        (float *) mm->data, ggml_nrows(x), x->ne[0], mm, nullptr, nullptr, false,
+                                        ggml_sycl_t2_skip_rot_store(cgraph, i + 2))) {
                 i += 2;
                 continue;
             }
