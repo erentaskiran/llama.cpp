@@ -718,6 +718,35 @@ struct vk_op_snake_push_constants {
     uint32_t ne1;
 };
 
+struct vk_op_inkling2_relbias_sub_push_constants {
+    uint32_t n_rows;
+    uint32_t n_head;
+    uint32_t n_tok;
+    uint32_t tab_off;
+    uint32_t s_off;
+    uint32_t tab_s1;
+    uint32_t tab_s2;
+    uint32_t _pad;
+};
+
+struct vk_op_inkling2_relbias_push_constants {
+    uint32_t n_kv;
+    uint32_t n_rows;
+    uint32_t n_tok;
+    uint32_t n_head;
+    uint32_t heads_per_block;
+    uint32_t sub_sink;
+    uint32_t tab_off;
+    uint32_t s_off;
+    uint32_t pos_off;
+    uint32_t mask_off;
+    uint32_t dst_off;
+    uint32_t tab_s1;
+    uint32_t tab_s2;
+    uint32_t pos_s1;
+    uint32_t mask_s1;
+};
+
 struct vk_op_pool1d_push_constants {
     uint32_t IL;
     uint32_t OL;

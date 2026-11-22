@@ -1,0 +1,55 @@
+#version 450
+
+#include "types.glsl"
+
+// Fused Inkling 2 relative-position attention mask:
+//   dst[dst_off + (h * n_tok + t) * n_kv + kv] = (tab[d, h, t] - s[h, t]) + mask[kv, t]
+// where d = clamp(pos[kv, t], 0, n_rows - 1).
+// When sub_sink == 0, tab already holds (tab - s) packed as [n_rows, n_head, n_tok].
+layout (binding = 0) readonly  buffer Tab  { float     data_tab[];  };
+layout (binding = 1) readonly  buffer S    { float     data_s[];    };
+layout (binding = 2) readonly  buffer Pos  { int       data_pos[];  };
+layout (binding = 3) readonly  buffer Mask { MASK_TYPE data_mask[]; };
+layout (binding = 4) writeonly buffer Dst  { DST_TYPE  data_dst[];  };
+
+layout (local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (push_constant) uniform parameter {
+    uint n_kv;
+    uint n_rows;
+    uint n_tok;
+    uint n_head;
+    uint heads_per_block;
+    uint sub_sink;
+    uint tab_off;
+    uint s_off;
+    uint pos_off;
+    uint mask_off;
+    uint dst_off;
+    uint tab_s1;
+    uint tab_s2;
+    uint pos_s1;
+    uint mask_s1;
+} p;
+
+void main() {
+    const uint kv = gl_GlobalInvocationID.x;
+    const uint t  = gl_GlobalInvocationID.y;
+    const uint h0 = gl_GlobalInvocationID.z * p.heads_per_block;
+    if (kv >= p.n_kv || t >= p.n_tok || h0 >= p.n_head) {
+        return;
+    }
+
+    const int d_raw = data_pos[p.pos_off + t * p.pos_s1 + kv];
+    const uint d    = uint(clamp(d_raw, 0, int(p.n_rows) - 1));
+    const float m   = float(data_mask[p.mask_off + t * p.mask_s1 + kv]);
+
+    const uint h1 = min(h0 + p.heads_per_block, p.n_head);
+    for (uint h = h0; h < h1; ++h) {
+        float b = data_tab[p.tab_off + t * p.tab_s2 + h * p.tab_s1 + d];
+        if (p.sub_sink != 0u) {
+            b = b - data_s[p.s_off + t * p.n_head + h];
+        }
+        data_dst[p.dst_off + (h * p.n_tok + t) * p.n_kv + kv] = DST_TYPE(b + m);
+    }
+}

@@ -1,0 +1,34 @@
+#version 450
+
+#include "types.glsl"
+
+// Subtracts per-head sink logit from relative-bias table:
+//   dst[(t * n_head + h) * n_rows + d] = tab[tab_off + t * tab_s2 + h * tab_s1 + d] - s[s_off + t * n_head + h]
+layout (binding = 0) readonly  buffer Tab { float data_tab[]; };
+layout (binding = 1) readonly  buffer S   { float data_s[];   };
+layout (binding = 2) writeonly buffer Dst { float data_dst[]; };
+
+layout (local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (push_constant) uniform parameter {
+    uint n_rows;
+    uint n_head;
+    uint n_tok;
+    uint tab_off;
+    uint s_off;
+    uint tab_s1;
+    uint tab_s2;
+    uint _pad;
+} p;
+
+void main() {
+    const uint d = gl_GlobalInvocationID.x;
+    const uint h = gl_GlobalInvocationID.y;
+    const uint t = gl_GlobalInvocationID.z;
+    if (d >= p.n_rows || h >= p.n_head || t >= p.n_tok) {
+        return;
+    }
+    const float tv = data_tab[p.tab_off + t * p.tab_s2 + h * p.tab_s1 + d];
+    const float sv = data_s[p.s_off + t * p.n_head + h];
+    data_dst[(t * p.n_head + h) * p.n_rows + d] = tv - sv;
+}
