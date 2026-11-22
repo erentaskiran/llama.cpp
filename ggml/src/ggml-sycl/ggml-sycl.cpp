@@ -5934,6 +5934,11 @@ static bool ggml_sycl_t2_can_skip_rot_store(const ggml_cgraph * cgraph, int mm_i
     if (mm->flags & GGML_TENSOR_FLAG_OUTPUT) {
         return false;
     }
+    const int64_t mm_K = mm->ne[0] * mm->ne[1];
+    const int64_t mm_M = mm->ne[2] * mm->ne[3];
+    if (mm_K <= 0 || mm_M <= 0 || mm->ne[3] != 1) {
+        return false;
+    }
     const int64_t w8a8_min = ggml_sycl_t2_w8a8_min();
     // mm and the views of it (same buffer, same size) carry the same floats
     std::vector<const ggml_tensor *> alias{ mm };
@@ -5967,12 +5972,18 @@ static bool ggml_sycl_t2_can_skip_rot_store(const ggml_cgraph * cgraph, int mm_i
             alias.push_back(nk);
             continue;
         }
-        // a reader must be a T2 MUL_MAT served from the int8 cache: not oneDNN w8a8 (it reads the fp32 tensor)
+        // a reader must be a T2 MUL_MAT served from the exact same g_quant_have entry (same key, M, K, contiguous stride)
         if (nk->op != GGML_OP_MUL_MAT || nk->src[1] == nullptr || !is_alias(nk->src[1]) ||
             !ggml_sycl_t2_tensor(nk->src[0])) {
             return false;
         }
-        const int64_t M = nk->src[1]->ne[1] * nk->src[1]->ne[2];
+        const ggml_tensor * act  = nk->src[1];
+        const void *        ckey = act->view_src && act->view_offs == 0 ? act->view_src : act;
+        const int64_t       M    = act->ne[1] * act->ne[2];
+        if (ckey != mm || act->data != mm->data || act->ne[0] != mm_K || M != mm_M ||
+            act->nb[1] != (size_t) mm_K * sizeof(float)) {
+            return false;
+        }
         if (w8a8_min > 0 && M >= w8a8_min) {
             return false;
         }
@@ -5980,6 +5991,28 @@ static bool ggml_sycl_t2_can_skip_rot_store(const ggml_cgraph * cgraph, int mm_i
         ++ncons;
     }
     if (ncons == 0) {
+        return false;
+    }
+    // Global liveness proof across ggml_backend_sched splits: if ggml_gallocr reassigned mm->data to a later compute
+    // node in THIS cgraph (after `last`), then mm is mathematically dead globally (no later split or MTP head can read it).
+    const char * mm_beg = (const char *) mm->data;
+    const char * mm_end = mm_beg + ggml_nbytes(mm);
+    bool overwritten_later = false;
+    for (int j = last + 1; j < cgraph->n_nodes; ++j) {
+        const ggml_tensor * nk = cgraph->nodes[j];
+        if (nk->op == GGML_OP_NONE || nk->op == GGML_OP_RESHAPE || nk->op == GGML_OP_VIEW ||
+            nk->op == GGML_OP_PERMUTE || nk->op == GGML_OP_TRANSPOSE ||
+            (nk->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || nk->data == nullptr) {
+            continue;
+        }
+        const char * nb = (const char *) nk->data;
+        const char * ne = nb + ggml_nbytes(nk);
+        if (mm_beg < ne && nb < mm_end) {
+            overwritten_later = true;
+            break;
+        }
+    }
+    if (!overwritten_later) {
         return false;
     }
     // a node between cache fill and the last consumer that quantizes a different activation evicts this mm's cache entry
