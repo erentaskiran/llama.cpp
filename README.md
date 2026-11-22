@@ -56,6 +56,28 @@
 >
 > They report that all 20,882 `test-backend-ops` cases pass, including the `INKLING2_*` ones, and that spot-check
 > prompts came back correct.
+>
+> **Vulkan (`inkling2-vulkan` branch).** All 11 fused Inkling 2 glue-op chains (`CLIP`, `SITU`, `CONV`, `CONV_STATE`,
+> `CONV_DYN`, `MIX`, `CTRL_DOWN`, `CTRL_OUT`, `CTRL_NORM`, `CTRL_TAIL`, `RELBIAS`) are also ported to portable GLSL
+> compute shaders in `ggml-vulkan` (`ggml/src/ggml-vulkan/ggml-vulkan-inkling2.hpp` and
+> `ggml/src/ggml-vulkan/vulkan-shaders/inkling2_*.comp`). Build with `-DGGML_VULKAN=ON`; nothing needs to be enabled
+> at runtime, and other models are unaffected. All 82/82 `test-backend-ops -b Vulkan0 -o INKLING2_*` cases pass.
+>
+> Intel Arc B580 12 GB (Mesa Vulkan), Inkling-2-Mini-UD-Q2_K_XL (100% VRAM), `llama-bench -fa 1 -ngl 99 -ctk q4_0 -ctv q4_0`,
+> comparing this branch with `GGML_VK_DISABLE_FUSION=1` (already including `7ec7714f`) vs fused, tokens/s:
+>
+> | context depth | prefill (pp512) unfused | prefill fused | decode (tg64) unfused | decode fused |
+> |---:|---:|---:|---:|---:|
+> | 0 (`-ub 64`) | 171.3 | 195.6 (+14%) | 29.2 | 38.6 (+32%) |
+> | 4K (`-ub 64`) | 148.3 | 172.4 (+16%) | 22.7 | 28.3 (+25%) |
+> | 8K (`-ub 64`) | 138.7 | 162.9 (+17%) | 20.8 | 25.5 (+23%) |
+> | 16K (`-ub 64`) | 119.5 | 141.6 (+18%) | 17.9 | 21.3 (+19%) |
+> | 32K (`-ub 64`) | 94.9 | 114.1 (+20%) | 13.9 | 16.0 (+15%) |
+> | 0 (`-ub 256`) | 343.6 | 439.3 (+28%) | 29.2 | 38.7 (+33%) |
+> | 8K (`-ub 256`) | 239.8 | 315.8 (+32%) | 20.9 | 25.6 (+23%) |
+>
+> Partial-offload Q4_K_M (`-ot 'blk[.]([0-5]|1[89]|2[0-3])[.]ffn_.*_exps=CPU'`, `q8_0` KV, `-ub 64`) also gains
+> +18–19% decode speed (`20.8 → 24.7 tok/s` at d=0, `16.5 → 19.4 tok/s` at d=8K).
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
 
