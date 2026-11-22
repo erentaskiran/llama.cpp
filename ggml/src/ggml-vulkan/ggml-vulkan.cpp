@@ -4125,6 +4125,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_snake_f16,  "snake_f16",  snake_f16_len,  snake_f16_data,  "main", 4, sizeof(vk_op_snake_push_constants), {256, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_snake_bf16, "snake_bf16", snake_bf16_len, snake_bf16_data, "main", 4, sizeof(vk_op_snake_push_constants), {256, 1, 1}, {}, 1);
 
+    ggml_vk_create_pipeline(device, device->pipeline_inkling2_clip_f32,        "inkling2_clip_f32",        inkling2_clip_f32_len,        inkling2_clip_f32_data,        "main", 3, sizeof(vk_op_inkling2_clip_push_constants),        {1, 1, 1},   {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_inkling2_situ_f32,        "inkling2_situ_f32",        inkling2_situ_f32_len,        inkling2_situ_f32_data,        "main", 4, sizeof(vk_op_inkling2_situ_push_constants),        {1, 1, 1},   {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_inkling2_conv_f32,        "inkling2_conv_f32",        inkling2_conv_f32_len,        inkling2_conv_f32_data,        "main", 5, sizeof(vk_op_inkling2_conv_push_constants),        {1, 1, 1},   {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_inkling2_conv_state_f32,  "inkling2_conv_state_f32",  inkling2_conv_state_f32_len,  inkling2_conv_state_f32_data,  "main", 7, sizeof(vk_op_inkling2_conv_state_push_constants),  {1, 1, 1},   {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_inkling2_conv_dyn_f32,    "inkling2_conv_dyn_f32",    inkling2_conv_dyn_f32_len,    inkling2_conv_dyn_f32_data,    "main", 7, sizeof(vk_op_inkling2_conv_dyn_push_constants),    {1, 1, 1},   {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_inkling2_relbias_sub_f32, "inkling2_relbias_sub_f32", inkling2_relbias_sub_f32_len, inkling2_relbias_sub_f32_data, "main", 3, sizeof(vk_op_inkling2_relbias_sub_push_constants), {256, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_inkling2_relbias[0][0],   "inkling2_relbias_f16_f16", inkling2_relbias_f16_f16_len, inkling2_relbias_f16_f16_data, "main", 5, sizeof(vk_op_inkling2_relbias_push_constants),     {256, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_inkling2_relbias[0][1],   "inkling2_relbias_f16_f32", inkling2_relbias_f16_f32_len, inkling2_relbias_f16_f32_data, "main", 5, sizeof(vk_op_inkling2_relbias_push_constants),     {256, 1, 1}, {}, 1);
@@ -16258,6 +16263,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                     graph->nodes[j]->op == GGML_OP_MUL &&
                     graph->nodes[j-1]->op == GGML_OP_RMS_NORM) {
                     for (int k = j + 1; k < std::min(j + 15, graph->n_nodes); ++k) {
+                        if (used[k] || in_inkling2[k]) {
+                            continue;
+                        }
                         if (graph->nodes[k]->op == GGML_OP_ROPE &&
                             graph->nodes[k]->src[0] == graph->nodes[j] &&
                             // Check that other srcs are already valid
@@ -16275,7 +16283,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                     int view_idx = -1;
                     int set_rows_idx = -1;
                     for (int k = rope_idx + 1; k < std::min(rope_idx + 15, graph->n_nodes); ++k) {
-                        if (used[k]) {
+                        if (used[k] || in_inkling2[k]) {
                             continue;
                         }
                         if (view_idx == -1 && graph->nodes[k]->op == GGML_OP_VIEW && graph->nodes[k]->src[0] == graph->nodes[rope_idx]) {
@@ -16312,6 +16320,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                     graph->nodes[j]->op == GGML_OP_ADD_ID &&
                     graph->nodes[j-1]->op == GGML_OP_MUL_MAT_ID) {
                     for (int k = j + 1; k < std::min(j + 15, graph->n_nodes); ++k) {
+                        if (used[k] || in_inkling2[k]) {
+                            continue;
+                        }
                         if (graph->nodes[k]->op == GGML_OP_MUL &&
                             graph->nodes[k]->src[0] == graph->nodes[j] &&
                             // src1 must either be weights or already processed
@@ -16327,6 +16338,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                     graph->nodes[j]->op == GGML_OP_ADD &&
                     graph->nodes[j-1]->op == GGML_OP_MUL_MAT) {
                     for (int k = j + 1; k < std::min(j + 15, graph->n_nodes); ++k) {
+                        if (used[k] || in_inkling2[k]) {
+                            continue;
+                        }
                         if (graph->nodes[k]->op == GGML_OP_ADD &&
                             graph->nodes[k]->src[0] == graph->nodes[j] &&
                             // src1 must either be weights or already processed
@@ -16342,6 +16356,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                     graph->nodes[j]->op == GGML_OP_ADD &&
                     graph->nodes[j-1]->op == GGML_OP_SSM_CONV) {
                     for (int k = j + 1; k < std::min(j + 15, graph->n_nodes); ++k) {
+                        if (used[k] || in_inkling2[k]) {
+                            continue;
+                        }
                         if (graph->nodes[k]->op == GGML_OP_UNARY &&
                             graph->nodes[k]->src[0] == graph->nodes[j]) {
                             current_set.push_back(k);
@@ -16354,6 +16371,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 if (j > 0 &&
                     graph->nodes[j]->op == GGML_OP_UNARY) {
                     for (int k = j + 1; k < std::min(j + 15, graph->n_nodes); ++k) {
+                        if (used[k] || in_inkling2[k]) {
+                            continue;
+                        }
                         ggml_tensor * mul = graph->nodes[k];
                         if (mul->op != GGML_OP_MUL || (mul->src[0] != graph->nodes[j] && mul->src[1] != graph->nodes[j])) {
                             continue;
@@ -16377,7 +16397,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         // Skip this if it would break a fusion optimization (don't split up add->rms_norm or add->add).
         if (graph->nodes[current_set.back()]->op != GGML_OP_ADD) {
             for (int j = first_unused+1; j < std::min(first_unused + NUM_TO_CHECK, graph->n_nodes); ++j) {
-                if (used[j]) {
+                if (used[j] || in_inkling2[j]) {
                     continue;
                 }
                 if (!is_empty(graph->nodes[j])) {

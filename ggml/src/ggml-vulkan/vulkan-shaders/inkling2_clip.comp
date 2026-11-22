@@ -1,0 +1,71 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer X { float data_x[]; };
+layout(binding = 1) readonly buffer W { float data_w[]; };
+layout(binding = 2) writeonly buffer D { float data_d[]; };
+
+layout(push_constant) uniform parameter {
+    uint ncols;
+    uint nrows;
+    uint ne1;
+    uint w_ne1;
+    uint w_s1;
+    uint has_w;
+    uint x_off;
+    uint w_off;
+    uint dst_off;
+    float s0;
+    float s1;
+    float c;
+    float lo;
+    float hi;
+} p;
+
+shared float sdata[256];
+
+void main() {
+    const uint row = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    if (row >= p.nrows) {
+        return;
+    }
+
+    const uint tid = gl_LocalInvocationID.x;
+    const uint x_base = p.x_off + row * p.ncols;
+    const uint w_base = p.has_w != 0u ? (p.w_off + ((row % p.ne1) % p.w_ne1) * p.w_s1) : 0u;
+    const uint d_base = p.dst_off + row * p.ncols;
+
+    float sum = 0.0;
+    for (uint i = tid; i < p.ncols; i += 256u) {
+        float a = data_x[x_base + i];
+        if (p.has_w != 0u) {
+            a *= data_w[w_base + i];
+        }
+        sum += a * a;
+    }
+
+    sdata[tid] = sum;
+    barrier();
+
+    [[unroll]] for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            sdata[tid] += sdata[tid + stride];
+        }
+        barrier();
+    }
+
+    const float norm = p.s0 * sqrt(sdata[0]) + p.s1;
+    const float factor = clamp(p.c / norm, p.lo, p.hi);
+
+    // Entire row has been read before the reduction barriers, so dst == x is safe.
+    for (uint i = tid; i < p.ncols; i += 256u) {
+        float a = data_x[x_base + i];
+        if (p.has_w != 0u) {
+            a *= data_w[w_base + i];
+        }
+        data_d[d_base + i] = a * factor;
+    }
+}

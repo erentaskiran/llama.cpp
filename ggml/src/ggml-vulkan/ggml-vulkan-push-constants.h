@@ -718,6 +718,113 @@ struct vk_op_snake_push_constants {
     uint32_t ne1;
 };
 
+struct vk_op_inkling2_clip_push_constants {
+    uint32_t ncols;
+    uint32_t nrows;
+    uint32_t ne1;
+    uint32_t w_ne1;
+    uint32_t w_s1;
+    uint32_t has_w;
+    uint32_t x_off;
+    uint32_t w_off;
+    uint32_t dst_off;
+    float s0;
+    float s1;
+    float c;
+    float lo;
+    float hi;
+};
+
+struct vk_op_inkling2_situ_push_constants {
+    uint32_t n_ff;
+    uint32_t n_used;
+    uint32_t n;
+    uint32_t gather;
+    uint32_t gu_off;
+    uint32_t s_off;
+    uint32_t ids_off;
+    uint32_t dst_off;
+    uint32_t gu_s1;
+    uint32_t gu_s2;
+    uint32_t s_s1;
+    uint32_t s_s2;
+    uint32_t ids_s1;
+    float a0;
+    float a1;
+    float b0;
+    float b1;
+    float c0;
+    float c1;
+    float d0;
+    float d1;
+};
+
+struct vk_op_inkling2_conv_push_constants {
+    uint32_t d_conv;
+    uint32_t n_c;
+    uint32_t n_t;
+    uint32_t n;
+    uint32_t has_res;
+    uint32_t x_off;
+    uint32_t w_off;
+    uint32_t r_off;
+    uint32_t res_off;
+    uint32_t dst_off;
+    uint32_t x_s1;
+    uint32_t x_s2;
+    uint32_t w_s1;
+    float s0;
+    float s1;
+};
+
+struct vk_op_inkling2_conv_state_push_constants {
+    uint32_t d_conv;
+    uint32_t n_c;
+    uint32_t n_t;
+    uint32_t n;
+    uint32_t has_res;
+    uint32_t past_off;
+    uint32_t cur_off;
+    uint32_t w_off;
+    uint32_t r_off;
+    uint32_t res_off;
+    uint32_t cell_off;
+    uint32_t dst_off;
+    uint32_t past_s1;
+    uint32_t past_s2;
+    uint32_t cur_s0;
+    uint32_t cur_s1;
+    uint32_t cur_s2;
+    uint32_t w_s1;
+    uint32_t cell_s1;
+    float s0;
+    float s1;
+};
+
+struct vk_op_inkling2_conv_dyn_push_constants {
+    uint32_t d_conv;
+    uint32_t n_c;
+    uint32_t head_size;
+    uint32_t n;
+    uint32_t past_off;
+    uint32_t cur_off;
+    uint32_t w_off;
+    uint32_t tap_off;
+    uint32_t r_off;
+    uint32_t cell_off;
+    uint32_t dst_off;
+    uint32_t past_s1;
+    uint32_t past_s2;
+    uint32_t cur_s1;
+    uint32_t cur_s2;
+    uint32_t w_s1;
+    uint32_t tap_s1;
+    uint32_t tap_s2;
+    uint32_t cell_s1;
+    float s0;
+    float s1;
+};
+
 struct vk_op_inkling2_relbias_sub_push_constants {
     uint32_t n_rows;
     uint32_t n_head;

@@ -1,0 +1,49 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer X   { float data_x[]; };
+layout(binding = 1) readonly buffer W   { float data_w[]; };
+layout(binding = 2) readonly buffer R   { float data_r[]; };
+layout(binding = 3) readonly buffer RES { float data_res[]; };
+layout(binding = 4) writeonly buffer D  { float data_d[]; };
+
+layout(push_constant) uniform parameter {
+    uint d_conv;
+    uint n_c;
+    uint n_t;
+    uint n;
+    uint has_res;
+    uint x_off;
+    uint w_off;
+    uint r_off;
+    uint res_off;
+    uint dst_off;
+    uint x_s1;
+    uint x_s2;
+    uint w_s1;
+    float s0;
+    float s1;
+} p;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * 256u) + gl_GlobalInvocationID.x;
+    if (i >= p.n) {
+        return;
+    }
+
+    const uint c = i % p.n_c;
+    const uint t = (i / p.n_c) % p.n_t;
+    const uint s = i / (p.n_c * p.n_t);
+
+    const uint x_base = p.x_off + s * p.x_s2 + c * p.x_s1 + t;
+    const uint w_base = p.w_off + c * p.w_s1;
+
+    float sum = 0.0;
+    for (uint k = 0u; k < p.d_conv; ++k) {
+        sum += data_x[x_base + k] * data_w[w_base + k];
+    }
+
+    const float y = (data_r[p.r_off + i] + sum) * p.s0 + p.s1;
+    data_d[p.dst_off + i] = p.has_res != 0u ? (data_res[p.res_off + i] + y) : y;
+}

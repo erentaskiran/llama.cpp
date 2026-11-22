@@ -1,0 +1,87 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer PAST { float data_past[]; };
+layout(binding = 1) readonly buffer CUR  { float data_cur[]; };
+layout(binding = 2) readonly buffer W    { float data_w[]; };
+layout(binding = 3) readonly buffer TAP  { float data_tap[]; };
+layout(binding = 4) readonly buffer R    { float data_r[]; };
+layout(binding = 5) writeonly buffer CELL { float data_cell[]; };
+layout(binding = 6) writeonly buffer D    { float data_d[]; };
+
+layout(push_constant) uniform parameter {
+    uint d_conv;
+    uint n_c;
+    uint head_size;
+    uint n;
+    uint past_off;
+    uint cur_off;
+    uint w_off;
+    uint tap_off;
+    uint r_off;
+    uint cell_off;
+    uint dst_off;
+    uint past_s1;
+    uint past_s2;
+    uint cur_s1;
+    uint cur_s2;
+    uint w_s1;
+    uint tap_s1;
+    uint tap_s2;
+    uint cell_s1;
+    float s0;
+    float s1;
+} p;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * 256u) + gl_GlobalInvocationID.x;
+    if (i >= p.n) {
+        return;
+    }
+
+    const uint c = i % p.n_c;
+    const uint s = i / p.n_c;
+    const uint h = c / p.head_size;
+    const uint d_state = p.d_conv - 1u;
+
+    const uint past_base = p.past_off + s * p.past_s2 + c * p.past_s1;
+    const uint cur_idx   = p.cur_off  + s * p.cur_s2  + c * p.cur_s1;
+    const uint w_base    = p.w_off    + c * p.w_s1;
+    const uint tap_base  = p.tap_off  + s * p.tap_s2  + h * p.tap_s1;
+
+    float x[8];
+    [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+        if (k < d_state) {
+            x[k] = data_past[past_base + k];
+        } else if (k == d_state) {
+            x[k] = data_cur[cur_idx];
+        }
+    }
+
+    float sum = 0.0;
+    [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+        if (k < p.d_conv) {
+            sum += x[k] * data_w[w_base + k];
+        }
+    }
+
+    [[unroll]] for (uint l = 0u; l < 8u; ++l) {
+        if (l < p.d_conv) {
+            sum += x[p.d_conv - 1u - l] * data_tap[tap_base + l];
+        }
+    }
+
+    const float r_val = data_r[p.r_off + i];
+
+    const uint cell_base = p.cell_off + s * p.cell_s1 + c * d_state;
+    [[unroll]] for (uint k = 0u; k < 7u; ++k) {
+        if (k < d_state) {
+            data_cell[cell_base + k] = x[k + 1u];
+        }
+    }
+
+    data_d[p.dst_off + i] = (r_val + sum) * p.s0 + p.s1;
+}

@@ -1006,6 +1006,11 @@ struct vk_device_struct {
     vk_pipeline pipeline_snake_f32;
     vk_pipeline pipeline_snake_f16;
     vk_pipeline pipeline_snake_bf16;
+    vk_pipeline pipeline_inkling2_clip_f32;
+    vk_pipeline pipeline_inkling2_situ_f32;
+    vk_pipeline pipeline_inkling2_conv_f32;
+    vk_pipeline pipeline_inkling2_conv_state_f32;
+    vk_pipeline pipeline_inkling2_conv_dyn_f32;
     vk_pipeline pipeline_inkling2_relbias_sub_f32;
     vk_pipeline pipeline_inkling2_relbias[2][2];
     vk_pipeline pipeline_pool1d_f32;
@@ -1303,6 +1308,11 @@ class vk_perf_logger {
 
 enum ggml_vk_inkling2_type {
     GGML_VK_INKLING2_NONE = 0,
+    GGML_VK_INKLING2_CLIP,
+    GGML_VK_INKLING2_SITU,
+    GGML_VK_INKLING2_CONV,
+    GGML_VK_INKLING2_CONV_STATE,
+    GGML_VK_INKLING2_CONV_DYN,
     GGML_VK_INKLING2_RELBIAS,
 };
 

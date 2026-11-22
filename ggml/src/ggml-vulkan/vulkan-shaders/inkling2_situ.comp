@@ -1,0 +1,64 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer GU  { float data_gu[]; };
+layout(binding = 1) readonly buffer S   { float data_s[]; };
+layout(binding = 2) readonly buffer IDS { int   data_ids[]; };
+layout(binding = 3) writeonly buffer D  { float data_d[]; };
+
+layout(push_constant) uniform parameter {
+    uint n_ff;
+    uint n_used;
+    uint n;
+    uint gather;
+    uint gu_off;
+    uint s_off;
+    uint ids_off;
+    uint dst_off;
+    uint gu_s1;
+    uint gu_s2;
+    uint s_s1;
+    uint s_s2;
+    uint ids_s1;
+    float a0;
+    float a1;
+    float b0;
+    float b1;
+    float c0;
+    float c1;
+    float d0;
+    float d1;
+} p;
+
+float safe_tanh(float x) {
+    return tanh(clamp(x, -15.0, 15.0));
+}
+
+void main() {
+    const uint i = gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * 256u) + gl_GlobalInvocationID.x;
+    if (i >= p.n) {
+        return;
+    }
+
+    const uint j = i % p.n_ff;
+    const uint e = (i / p.n_ff) % p.n_used;
+    const uint t = i / (p.n_ff * p.n_used);
+
+    float s;
+    if (p.gather != 0u) {
+        const uint eid = uint(data_ids[p.ids_off + t * p.ids_s1 + e]);
+        s = data_s[p.s_off + eid];
+    } else {
+        s = data_s[p.s_off + t * p.s_s2 + e * p.s_s1];
+    }
+
+    const uint gu_base = p.gu_off + t * p.gu_s2 + e * p.gu_s1;
+    const float g = data_gu[gu_base + j] * s;
+    const float u = data_gu[gu_base + p.n_ff + j] * s;
+
+    const float act = (p.b0 * safe_tanh(p.a0 * g + p.a1) + p.b1) * (1.0 / (1.0 + exp(-g)));
+    const float lin = p.d0 * safe_tanh(p.c0 * u + p.c1) + p.d1;
+
+    data_d[p.dst_off + i] = act * lin;
+}

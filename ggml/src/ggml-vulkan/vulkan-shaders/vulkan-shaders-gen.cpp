@@ -1112,6 +1112,11 @@ void process_shaders() {
     string_to_spv("snake_f16",  "snake.comp", {{"DATA_A_F16", "1"},  {"A_TYPE", "float16_t"}, {"D_TYPE", "float16_t"}});
     string_to_spv("snake_bf16", "snake.comp", {{"DATA_A_BF16", "1"}, {"DATA_D_BF16", "1"}, {"A_TYPE", "uint16_t"},  {"D_TYPE", "uint16_t"}});
 
+    string_to_spv("inkling2_clip_f32",        "inkling2_clip.comp",        {});
+    string_to_spv("inkling2_situ_f32",        "inkling2_situ.comp",        {});
+    string_to_spv("inkling2_conv_f32",        "inkling2_conv.comp",        {});
+    string_to_spv("inkling2_conv_state_f32",  "inkling2_conv_state.comp",  {});
+    string_to_spv("inkling2_conv_dyn_f32",    "inkling2_conv_dyn.comp",    {});
     string_to_spv("inkling2_relbias_sub_f32", "inkling2_relbias_sub.comp", {});
     string_to_spv("inkling2_relbias_f16_f16", "inkling2_relbias.comp", {{"MASK_TYPE", "float16_t"}, {"DST_TYPE", "float16_t"}});
     string_to_spv("inkling2_relbias_f16_f32", "inkling2_relbias.comp", {{"MASK_TYPE", "float16_t"}, {"DST_TYPE", "float"}});
