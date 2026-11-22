@@ -7264,7 +7264,7 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
             ggml_sycl_l2_norm(ctx, dst);
             break;
         case GGML_OP_MUL_MAT:
-            if (dst->src[0]->ne[3] != dst->src[1]->ne[3]) {
+            if (dst->src[0]->ne[3] != dst->src[1]->ne[3] && !ggml_sycl_op_fwht_supported(dst)) {
                 return false;
             }
             /* ggml_sycl_mul_mat_id is dependent on ggml_sycl_mul_mat */
@@ -9755,6 +9755,15 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
             {
+                // Hadamard-hinted MUL_MAT runs via ggml_sycl_op_fwht() which treats all
+                // outer dims (including ne[3] != src0->ne[3], e.g. quantized KV Q/K/V
+                // rotations [n, head_blocks, n_head, n_tokens]) as flat rows without
+                // reading src0. Accept it before the ne[3] == ne[3] guard so prefill does
+                // not split to CPU 48 times per forward pass.
+                if (ggml_sycl_op_fwht_supported(op)) {
+                    return true;
+                }
+
                 struct ggml_tensor * a = op->src[0];
                 struct ggml_tensor * b = op->src[1];
 
