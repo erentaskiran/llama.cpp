@@ -734,7 +734,7 @@ static void fattn_dec_q4_0_dpas(const char * Q, const char * K, const char * V, 
                                 float * parts, sycl::float2 * meta, float scale, int ne01, int ne02, int ne11,
                                 int nkvh, int ne03, int64_t nb01, int64_t nb02, int64_t nb03, int64_t nb11,
                                 int64_t nb12, int64_t nb13, int64_t nb21, int64_t nb22, int64_t nb23, int64_t nb31,
-                                int64_t nb33, int ne33, int nsplit, int chunk, dpct::queue_ptr stream) {
+                                int64_t nb33, int ne33, int nsplit, int chunk, int bal, dpct::queue_ptr stream) {
     constexpr int R    = G * NQ;             // query rows per KV head and token chunk
     constexpr int RT   = (R + 7) / 8;        // 8-row DPAS tiles
     constexpr int RP   = RT * 8;
@@ -752,6 +752,17 @@ static void fattn_dec_q4_0_dpas(const char * Q, const char * K, const char * V, 
     constexpr int SW   = RW + 1;             // SLM row stride (odd: no bank conflicts on lane = key reads)
     static_assert(ST == 0 || (D == 256 && RW % 4 == 0), "staging is sized for D 256");
     static_assert((BL & 1) == 0 || (ST == 0 && D == 256), "block loads replace the per-lane reads of the D 256 unstaged path");
+    // SLM per work-group in bytes; the staged K / V tile only exists when ST. GGML_SYCL_FA_DEC_STAGE_NQ stages the 2- and
+    // 4-token chunks too, and those two must stay within 48 KB: 36544 B (NQ 2, KG 8) and 47744 B (NQ 4, KG 8). The 5-token
+    // chunk (GGML_SYCL_FA_DEC_NQ5=2, 54144 B) predates this and the 8-token one (unreachable, 71744 B) is not staged either.
+    constexpr int SLM_QB  = RT * NB * 16 * (int) sizeof(dp_short8);     // Q as int8: row tiles x blocks x 16 lanes
+    constexpr int SLM_DQ  = RT * NB * (int) sizeof(dp_float8);          // Q block scales
+    constexpr int SLM_S   = RP * TK * 4;                                // S = Q K^T, [row][key]
+    constexpr int SLM_P   = R16 * PS * 2;                               // P as f16, [row][key]
+    constexpr int SLM_MLA = 3 * R16 * 4;                                // sM, sL, sA
+    constexpr int SLM_KV  = ST ? TK * SW * 4 : (int) sizeof(uint32_t);  // staged K or V tile
+    constexpr int SLM_TOT = SLM_QB + SLM_DQ + SLM_S + SLM_P + SLM_MLA + SLM_KV;
+    static_assert(ST == 0 || (NQ != 2 && NQ != 4) || SLM_TOT <= 49152, "ST = 1 SLM budget (48 KB per work-group)");
     const int nqc = (ne01 + NQ - 1) / NQ;    // token chunks
     const int probe_env = ggml_sycl_knob("GGML_SYCL_FA_DEC_DPAS_PROBE", 0);
     const int        probe     = probe_env;  // phase probe: bit0 skip Q.K, bit1 skip P.V, bit2 skip softmax, bit3 Q.K loads only (no DPAS / scale math)
@@ -813,8 +824,20 @@ static void fattn_dec_q4_0_dpas(const char * Q, const char * K, const char * V, 
                 }
                 it.barrier(sycl::access::fence_space::local_space);
 
-                const int k_begin = split * chunk;
-                const int k_end   = sycl::min(k_begin + chunk, ne11);
+                // KV slice of this split: bal (GGML_SYCL_FA_DEC_BALANCED_SPLIT) hands the key tiles out evenly - slice sp
+                // owns base or base + 1 tiles - so the union is [0, ne11) with no gap and no overlap and no slice runs a
+                // short tail; bal = 0 keeps the uniform chunk, whose last slice may be a stub.
+                int k_begin, k_end;
+                if (bal) {
+                    const int nt = (ne11 + TK - 1) / TK, bs = nt / nsplit, rm = nt % nsplit;
+                    const int st = split * bs + (split < rm ? split : rm);
+                    const int et = st + bs + (split < rm ? 1 : 0);
+                    k_begin      = st * TK;
+                    k_end        = sycl::min(et * TK, ne11);
+                } else {
+                    k_begin = split * chunk;
+                    k_end   = sycl::min(k_begin + chunk, ne11);
+                }
                 const char * Kh = K + seq * nb13 + kvh * nb12;
                 const char * Vh = V + seq * nb23 + kvh * nb22;
                 const sycl::half * mrow = mask ? (const sycl::half *) (mask + (seq % ne33) * nb33) : nullptr;
@@ -1132,7 +1155,7 @@ static void fattn_dec_pq2_0m_dpas(const char * Q, const char * K, const char * V
                                  float * parts, sycl::float2 * meta, float scale, int ne01, int ne02, int ne11,
                                  int nkvh, int ne03, int64_t nb01, int64_t nb02, int64_t nb03, int64_t nb11,
                                  int64_t nb12, int64_t nb13, int64_t nb21, int64_t nb22, int64_t nb23, int64_t nb31,
-                                 int64_t nb33, int ne33, int nsplit, int chunk, dpct::queue_ptr stream) {
+                                 int64_t nb33, int ne33, int nsplit, int chunk, int bal, dpct::queue_ptr stream) {
     constexpr int R    = G * NQ;             // query rows per KV head and token chunk
     constexpr int RT   = (R + 7) / 8;        // 8-row DPAS tiles
     constexpr int RP   = RT * 8;
@@ -1155,6 +1178,17 @@ static void fattn_dec_pq2_0m_dpas(const char * Q, const char * K, const char * V
     static_assert(D == 256 && DPS == QK_PQ2_0 / 8, "the pq2_0m P.V phase maps one qs dword of codes per subgroup");
     static_assert(RWQ % 4 == 0 && SWP % 2 == 1 && SWQ % 2 == 1, "staged rows are dword multiples");
     static_assert(sizeof(block_pq2_0m) % 4 == 0 && (int) sizeof(block_pq2_0m) == 4 * BW, "pq2_0m rows are dword multiples");
+    // SLM per work-group in bytes; the staged K / V tile only exists when ST. Staged shapes: NQ 1 20992 / 30176 B (pq2_0m /
+    // q4_0 K), NQ 2 27456 / 36576 B, NQ 4 38720 / 47776 B, NQ 5 45184 B (pq2_0m K only: a q4_0 K would need 54176 B).
+    constexpr int SLM_QB  = RT * NB * 16 * (int) sizeof(dp_short8);  // Q as int8
+    constexpr int SLM_DQ  = RT * NB * (int) sizeof(dp_float8);       // Q 32-dim window scales
+    constexpr int SLM_QS  = (K_IS_PQ2 ? RT * NBQ : 1) * (int) sizeof(dp_float8);  // Q block sums for the pq2_0m offsets
+    constexpr int SLM_S   = RP * TK * 4;                             // S = Q K^T
+    constexpr int SLM_P   = R16 * PS * 2;                            // P as f16
+    constexpr int SLM_MLA = 3 * R16 * 4;                             // sM, sL, sA
+    constexpr int SLM_KV  = ST ? TK * SWK * 4 : (int) sizeof(uint32_t);  // staged K tile, then V tile
+    constexpr int SLM_TOT = SLM_QB + SLM_DQ + SLM_QS + SLM_S + SLM_P + SLM_MLA + SLM_KV;
+    static_assert(ST == 0 || SLM_TOT <= 49152, "ST = 1 SLM budget (48 KB per work-group)");
     const int nqc = (ne01 + NQ - 1) / NQ;    // token chunks
     // ARC-LAB: GGML_SYCL_FA_DEC_PF: prefetch the next phase's key rows while this phase computes: 1 = into L1 (default),
     // 2 = into L3, 0 = off. A 72-byte pq2_0m row spans 2 cache lines from its start (+0, +64), a q4_0 row 3.
@@ -1231,8 +1265,20 @@ static void fattn_dec_pq2_0m_dpas(const char * Q, const char * K, const char * V
                 }
                 it.barrier(sycl::access::fence_space::local_space);
 
-                const int k_begin = split * chunk;
-                const int k_end   = sycl::min(k_begin + chunk, ne11);
+                // KV slice of this split: bal (GGML_SYCL_FA_DEC_BALANCED_SPLIT) hands the key tiles out evenly - slice sp
+                // owns base or base + 1 tiles - so the union is [0, ne11) with no gap and no overlap and no slice runs a
+                // short tail; bal = 0 keeps the uniform chunk, whose last slice may be a stub.
+                int k_begin, k_end;
+                if (bal) {
+                    const int nt = (ne11 + TK - 1) / TK, bs = nt / nsplit, rm = nt % nsplit;
+                    const int st = split * bs + (split < rm ? split : rm);
+                    const int et = st + bs + (split < rm ? 1 : 0);
+                    k_begin      = st * TK;
+                    k_end        = sycl::min(et * TK, ne11);
+                } else {
+                    k_begin = split * chunk;
+                    k_end   = sycl::min(k_begin + chunk, ne11);
+                }
                 const char * Kh = K + seq * nb13 + kvh * nb12;
                 const char * Vh = V + seq * nb23 + kvh * nb22;
                 const sycl::half * mrow = mask ? (const sycl::half *) (mask + (seq % ne33) * nb33) : nullptr;
@@ -1616,7 +1662,8 @@ void ggml_sycl_flash_attn_ext_dec(ggml_backend_sycl_context & ctx, ggml_tensor *
                    : ne01 <= 1 ? 1 : ne01 <= 2 ? 2 : ne01 <= 4 ? 4 : 8;
     // keys per tile (must match the instantiations below); DPAS: 16 x KG
     // SLM-staged K/V tiles (128 keys) for single-token decode: 48K 432 -> 247 us with the split count below. For 2+ tokens
-    // the extra SLM halves the work-groups per core and it loses (4 tok 48K 458 unstaged vs ~593 staged). GGML_SYCL_FA_DEC_STAGE=0 off.
+    // the extra SLM halves the work-groups per core and it lost with the old chunk split (4 tok 48K 458 unstaged vs ~593
+    // staged); GGML_SYCL_FA_DEC_STAGE_NQ (default 1) now stages the 2- and 4-token chunks as well. GGML_SYCL_FA_DEC_STAGE=0 off.
     const bool stage_env = ggml_sycl_knob("GGML_SYCL_FA_DEC_STAGE", 1) != 0;
     // ARC-LAB: 5-token query chunks (default, GGML_SYCL_FA_DEC_NQ5=1): MTP 4 drafts + 1 = 5-token verifies otherwise run the
     // 8-token kernel with 3 empty tokens (48 rows of Q.K / softmax for 30). B580 per layer: 16K 215 -> 175 us, 48K 637 ->
@@ -1646,11 +1693,16 @@ void ggml_sycl_flash_attn_ext_dec(ggml_backend_sycl_context & ctx, ggml_tensor *
     }
     const int  bl   = (b2d ? 1 : 0) | ((ggml_sycl_knob("GGML_SYCL_FA_DEC_GRF", 256) == 256 && nq >= 4) ? 2 : 0);
     const int nq5 = (dpas && !d512 && !g2 && ne01 == 5) ? nq5_env : 0;
+    // ARC-LAB: GGML_SYCL_FA_DEC_STAGE_NQ (default 1): also leave the 2- and 4-token chunks staged, whose whole-work-group
+    // SLM still fits 48 KB (q4_0 36544 / 47744 B, pq2_0m 27456-47776 B). =0 restores the 1-token-only staging for A/B runs.
+    const bool stage_nq = ggml_sycl_knob("GGML_SYCL_FA_DEC_STAGE_NQ", 1) != 0;
     // the SLM staging copies 16-byte chunks of a row, which a 72-byte pq2_0m row cannot do
-    const bool stage = dpas && stage_env && !d512 && !g2 && !pq2 && (nq == 1 || nq5 == 2) && !(b2d && b2d_env >= 2 && nq == 1);
-    // ARC-LAB: the same SLM staging for the pq2_0m cache, single-token decode only (128-key tiles, KG 8: 128 x 19 dwords =
-    // 9.7 KB for a 72-byte row; a q4_0 K row is 144 bytes, 18.9 KB, still the q4_0 staged kernel's size). 2+ tokens keep ST 0.
-    const bool stage_pq2 = dpas && stage_env && pq2 && nq == 1;
+    const bool stage = dpas && stage_env && !d512 && !g2 && !pq2 &&
+                       (nq == 1 || nq5 == 2 || (stage_nq && (nq == 2 || nq == 4))) && !(b2d && b2d_env >= 2 && nq == 1);
+    // ARC-LAB: the same SLM staging for the pq2_0m cache (128-key tiles, KG 8: 128 x 19 dwords = 9.7 KB for a 72-byte row;
+    // a q4_0 K row is 144 bytes, 18.9 KB, still the q4_0 staged kernel's size). The 5-token chunk stages a pq2_0m K only
+    // (45184 B): with a q4_0 K the same launch needs 54176 B, so that combination keeps ST 0.
+    const bool stage_pq2 = dpas && stage_env && pq2 && (nq == 1 || (stage_nq && (nq == 2 || nq == 4 || nq == 5)));
     const int tk   = (d512 || g2) ? (nq == 1 ? 256 : 128)
                    : stage_pq2 ? 128
                    : nq5 == 3 ? 256
@@ -1668,10 +1720,20 @@ void ggml_sycl_flash_attn_ext_dec(ggml_backend_sycl_context & ctx, ggml_tensor *
     const int target = target_env ? target_env
                      : (dpas && !d512 && !g2) ? std::max(1, wave / std::max(1, (int) K->ne[2]))
                      : std::max(64, 256 / std::max(1, (int) K->ne[2]));
+    // ARC-LAB: GGML_SYCL_FA_DEC_BALANCED_SPLIT (default 1): hand the key tiles out evenly instead of slicing a rounded-up
+    // chunk. At 64K / 90K / 128K `ceil(ntiles / nsplit)` gave the slices unequal tile counts - the last one a stub - so the
+    // work-group holding it finished the wave while the others idled. nsplit <= ntiles keeps at least one tile per slice and
+    // the slices partition [0, ne11) exactly. =0 restores the chunk slicing.
+    const int bal    = (dpas && ggml_sycl_knob("GGML_SYCL_FA_DEC_BALANCED_SPLIT", 1) != 0) ? 1 : 0;
     const int ntiles = (ne11 + tk - 1) / tk;
-    int nsplit       = std::max(1, std::min(target, ntiles));
-    const int chunk  = ((ntiles + nsplit - 1) / nsplit) * tk;
-    nsplit           = (ne11 + chunk - 1) / chunk;
+    int       nsplit = std::max(1, std::min(target, ntiles));
+    int       chunk;
+    if (bal) {
+        chunk = (ntiles / nsplit) * tk;  // the balanced path derives each slice from ne11 / nsplit / tk instead
+    } else {
+        chunk  = ((ntiles + nsplit - 1) / nsplit) * tk;
+        nsplit = (ne11 + chunk - 1) / chunk;
+    }
 
     ggml_sycl_pool_alloc<float>        parts(ctx.pool());
     ggml_sycl_pool_alloc<sycl::float2> meta(ctx.pool());
@@ -1689,7 +1751,7 @@ void ggml_sycl_flash_attn_ext_dec(ggml_backend_sycl_context & ctx, ggml_tensor *
 #define FATTN_DEC_DPAS_BL(NQ_, KG_, TC_, BL_) fattn_dec_q4_0_dpas<DEC_D, 6, NQ_, KG_, TC_, 0, BL_>((const char *) Q->data,      \
         (const char *) K->data, (const char *) V->data, mdata, (float *) dst->data, parts.get(), meta.get(), scale, ne01,       \
         (int) Q->ne[2], ne11, (int) K->ne[2], (int) Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3], K->nb[1], K->nb[2], K->nb[3],     \
-        V->nb[1], V->nb[2], V->nb[3], nb31, nb33, ne33, nsplit, chunk, stream)
+        V->nb[1], V->nb[2], V->nb[3], nb31, nb33, ne33, nsplit, chunk, bal, stream)
 #define FATTN_DEC_DPAS(NQ_, KG_, TC_) do { switch (bl) {                                                                   \
         case 3: FATTN_DEC_DPAS_BL(NQ_, KG_, TC_, 3); break; case 2: FATTN_DEC_DPAS_BL(NQ_, KG_, TC_, 2); break;            \
         case 1: FATTN_DEC_DPAS_BL(NQ_, KG_, TC_, 1); break; default: FATTN_DEC_DPAS_BL(NQ_, KG_, TC_, 0); break; } } while (0)
@@ -1697,7 +1759,7 @@ void ggml_sycl_flash_attn_ext_dec(ggml_backend_sycl_context & ctx, ggml_tensor *
 #define FATTN_DEC_PQ2_T(NQ_, KG_, TC_, KP_, BLQ_, ST_) fattn_dec_pq2_0m_dpas<DEC_D, 6, NQ_, KG_, TC_, BLQ_, KP_, ST_>((const char *) Q->data, \
         (const char *) K->data, (const char *) V->data, mdata, (float *) dst->data, parts.get(), meta.get(), scale, ne01,           \
         (int) Q->ne[2], ne11, (int) K->ne[2], (int) Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3], K->nb[1], K->nb[2], K->nb[3],          \
-        V->nb[1], V->nb[2], V->nb[3], nb31, nb33, ne33, nsplit, chunk, stream)
+        V->nb[1], V->nb[2], V->nb[3], nb31, nb33, ne33, nsplit, chunk, bal, stream)
 #define FATTN_DEC_PQ2_K(NQ_, KG_, TC_, KP_, ST_) do { switch (bl) {                                                         \
         case 2: FATTN_DEC_PQ2_T(NQ_, KG_, TC_, KP_, 2, ST_); break; default: FATTN_DEC_PQ2_T(NQ_, KG_, TC_, KP_, 0, ST_); break; } } while (0)
 #define FATTN_DEC_PQ2(NQ_, KG_, TC_, ST_) do { if (K->type == GGML_TYPE_PQ2_0M) {                                         \
@@ -1705,16 +1767,19 @@ void ggml_sycl_flash_attn_ext_dec(ggml_backend_sycl_context & ctx, ggml_tensor *
     if (pq2) {
         switch (nq) {
             case 1: if (stage_pq2) { FATTN_DEC_PQ2(1, 8, 1, 1); } else { FATTN_DEC_PQ2(1, 16, 1, 0); } break;
-            case 2: FATTN_DEC_PQ2(2, 8, 1, 0); break;
-            case 4: FATTN_DEC_PQ2(4, 16, 3, 0); break;
-            case 5: FATTN_DEC_PQ2(5, 8, 2, 0); break;   // MTP verify batch: 30 rows = 4 tiles, 8 key groups x 2
+            case 2: if (stage_pq2) { FATTN_DEC_PQ2(2, 8, 1, 1); } else { FATTN_DEC_PQ2(2, 8, 1, 0); } break;
+            case 4: if (stage_pq2) { FATTN_DEC_PQ2(4, 8, 3, 1); } else { FATTN_DEC_PQ2(4, 16, 3, 0); } break;
+            // MTP verify batch: 30 rows = 4 tiles, 8 key groups x 2. Staged for a pq2_0m K only (45184 B).
+            case 5: if (stage_pq2 && K->type == GGML_TYPE_PQ2_0M) { FATTN_DEC_PQ2_K(5, 8, 2, true, 1); }
+                    else { FATTN_DEC_PQ2(5, 8, 2, 0); }
+                    break;
             default: FATTN_DEC_PQ2(8, 8, 3, 0); break;  // 48 rows = 6 tiles, 8 key groups x 2
         }
     } else if (d512) {
 #define FATTN_DEC_DPAS512(NQ_, KG_, TC_) fattn_dec_q4_0_dpas<512, 16, NQ_, KG_, TC_>((const char *) Q->data, (const char *) K->data, \
         (const char *) V->data, mdata, (float *) dst->data, parts.get(), meta.get(), scale, ne01, (int) Q->ne[2], ne11,             \
         (int) K->ne[2], (int) Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3], K->nb[1], K->nb[2], K->nb[3], V->nb[1], V->nb[2],            \
-        V->nb[3], nb31, nb33, ne33, nsplit, chunk, stream)
+        V->nb[3], nb31, nb33, ne33, nsplit, chunk, bal, stream)
         if (nq == 1) {
             FATTN_DEC_DPAS512(1, 16, 2);   // 16 rows = 2 tiles, one chunk of 2 per key group
         } else {
@@ -1725,7 +1790,7 @@ void ggml_sycl_flash_attn_ext_dec(ggml_backend_sycl_context & ctx, ggml_tensor *
 #define FATTN_DEC_DPASG2(NQ_, KG_, TC_) fattn_dec_q4_0_dpas<DEC_D, 2, NQ_, KG_, TC_>((const char *) Q->data, (const char *) K->data, \
         (const char *) V->data, mdata, (float *) dst->data, parts.get(), meta.get(), scale, ne01, (int) Q->ne[2], ne11,            \
         (int) K->ne[2], (int) Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3], K->nb[1], K->nb[2], K->nb[3], V->nb[1], V->nb[2],           \
-        V->nb[3], nb31, nb33, ne33, nsplit, chunk, stream)
+        V->nb[3], nb31, nb33, ne33, nsplit, chunk, bal, stream)
         if (nq == 1) {
             FATTN_DEC_DPASG2(1, 16, 1);    // 2 rows (1 tile)
         } else {
@@ -1740,7 +1805,7 @@ void ggml_sycl_flash_attn_ext_dec(ggml_backend_sycl_context & ctx, ggml_tensor *
 #define FATTN_DEC_DPAS_ST(NQ_, KG_, TC_) fattn_dec_q4_0_dpas<DEC_D, 6, NQ_, KG_, TC_, 1>((const char *) Q->data, (const char *) K->data, \
         (const char *) V->data, mdata, (float *) dst->data, parts.get(), meta.get(), scale, ne01, (int) Q->ne[2], ne11,         \
         (int) K->ne[2], (int) Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3], K->nb[1], K->nb[2], K->nb[3], V->nb[1], V->nb[2],        \
-        V->nb[3], nb31, nb33, ne33, nsplit, chunk, stream)
+        V->nb[3], nb31, nb33, ne33, nsplit, chunk, bal, stream)
         switch (nq) {
             case 1: FATTN_DEC_DPAS_ST(1, 8, 1); break;
             case 8: FATTN_DEC_DPAS_ST(5, 8, 2); break;  // only with nq5 == 2 (stage is otherwise 1-token only)
