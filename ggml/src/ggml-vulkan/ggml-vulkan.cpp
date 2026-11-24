@@ -9473,7 +9473,13 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         const uint32_t per_blocks = CEIL_DIV(total_blocks, split_k);
         split_k = CEIL_DIV(total_blocks, per_blocks);
     } else if (gqa_ratio > 1 && workgroups_x <= Br) {
-        split_k = shader_core_count * 2 / (workgroups_x * workgroups_y * workgroups_z);
+        if (ctx->device->architecture == INTEL_XE2 && workgroups_x == 1 && KV >= 1024) {
+            // Xe2 has 8 XVEs/core (160 XVEs on B580); 2x cores leaves long-KV decode under-occupied.
+            // Keep at least 256 KV tokens per split (8 Bc=32 tiles) so SWA layers avoid reduce overhead.
+            split_k = std::min(shader_core_count * 12 / (workgroups_y * workgroups_z), std::max(1u, KV / 256u));
+        } else {
+            split_k = shader_core_count * 2 / (workgroups_x * workgroups_y * workgroups_z);
+        }
     } else if (gqa_ratio <= 1) {
         uint32_t total_wgs_no_split = Tr * workgroups_y * workgroups_z;
         if (total_wgs_no_split < shader_core_count * 2) {
