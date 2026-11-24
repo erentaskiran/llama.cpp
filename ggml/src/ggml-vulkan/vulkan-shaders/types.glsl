@@ -951,8 +951,9 @@ const uint32_t[2048] iq1s_grid_gpu_const = {
 };
 #endif
 
+#if !defined(NEEDS_IQ1S_GRID_GPU)
 shared uint16_t iq1s_grid[2048];
-#if defined(NEEDS_IQ1S_GRID_GPU)
+#else
 shared uint32_t iq1s_grid_gpu[2048];
 #endif
 
@@ -961,19 +962,20 @@ shared uint32_t iq1s_grid_gpu[2048];
 void init_iq_shmem(uvec3 wgsize)
 {
     // copy the table into shared memory and sync
+#if defined(NEEDS_IQ1S_GRID_GPU)
+    [[unroll]] for (uint i = 0; i < iq1s_grid_gpu_const.length(); i += wgsize.x) {
+        uint idx = i + gl_LocalInvocationIndex.x;
+        if (iq1s_grid_gpu_const.length() % wgsize.x == 0 || idx < iq1s_grid_gpu_const.length()) {
+            iq1s_grid_gpu[idx] = iq1s_grid_gpu_const[idx];
+        }
+    }
+#else
     [[unroll]] for (uint i = 0; i < iq1s_grid_const.length(); i += wgsize.x) {
         uint idx = i + gl_LocalInvocationIndex.x;
         if (iq1s_grid_const.length() % wgsize.x == 0 || idx < iq1s_grid_const.length()) {
             u16vec2 g = unpack16(iq1s_grid_const[idx]);
             iq1s_grid[2*idx+0] = g.x;
             iq1s_grid[2*idx+1] = g.y;
-        }
-    }
-#if defined(NEEDS_IQ1S_GRID_GPU)
-    [[unroll]] for (uint i = 0; i < iq1s_grid_gpu_const.length(); i += wgsize.x) {
-        uint idx = i + gl_LocalInvocationIndex.x;
-        if (iq1s_grid_gpu_const.length() % wgsize.x == 0 || idx < iq1s_grid_gpu_const.length()) {
-            iq1s_grid_gpu[idx] = iq1s_grid_gpu_const[idx];
         }
     }
 #endif
