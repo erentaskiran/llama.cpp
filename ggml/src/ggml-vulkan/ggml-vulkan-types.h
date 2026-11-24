@@ -1066,6 +1066,11 @@ struct vk_device_struct {
 
     vk::Fence fence;
     vk_buffer sync_staging;
+    vk_buffer iq_lut_buf;
+    size_t iq_lut_off_iq1s = 0;
+    size_t iq_lut_off_iq2xxs = 0;
+    size_t iq_lut_off_iq2xs = 0;
+    size_t iq_lut_off_iq2s = 0;
 
     ggml_backend_buffer_type buffer_type;
 

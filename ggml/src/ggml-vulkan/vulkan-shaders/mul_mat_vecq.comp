@@ -8,6 +8,13 @@
 #define KVALUES_IQ4NL_I8
 #define B_TYPE block_q8_1_x4
 
+#if defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S)
+#define USE_IQ_LUT_BUF
+#endif
+#if defined(DATA_A_NVFP4) || defined(DATA_A_MXFP4)
+#define FP4_NO_SHMEM
+#endif
+
 #include "mul_mat_vec_base.glsl"
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;

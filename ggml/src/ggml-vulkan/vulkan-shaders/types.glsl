@@ -555,6 +555,7 @@ struct block_iq1_m_packed64 {
 #define IQ1S_DELTA 0.125f
 #define IQ1M_DELTA 0.125f
 
+#if !defined(USE_IQ_LUT_BUF)
 // Packed IQ1S grid where every 2 vec8 are encoded on 32 bits (2 bits per coordinate).
 const uint[1024] iq1s_grid_const = {
     0xfffdffff, 0xfff7fff0, 0xffccfff5, 0xffdfffc0, 0xffd7ffdd, 0xff30ffd5, 0xff03ff0c, 0xff10ff01,
@@ -982,9 +983,10 @@ void init_iq_shmem(uvec3 wgsize)
     barrier();
 }
 #endif
+#endif // !defined(USE_IQ_LUT_BUF)
 #endif
 
-#if defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S)
+#if (defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S)) && !defined(USE_IQ_LUT_BUF)
 #if defined(DATA_A_IQ2_S)
 shared uvec2 iq2s_grid[1024];
 #elif defined(DATA_A_IQ2_XS)
@@ -1010,6 +1012,7 @@ struct block_iq2_xxs_packed16
 };
 
 #if defined(DATA_A_IQ2_XXS)
+#if !defined(USE_IQ_LUT_BUF)
 
 const uvec2[256] iq2xxs_grid_const = {
     uvec2(0x08080808, 0x08080808), uvec2(0x0808082b, 0x08080808), uvec2(0x08081919, 0x08080808), uvec2(0x08082b08, 0x08080808),
@@ -1091,6 +1094,7 @@ void init_iq_shmem(uvec3 wgsize)
     barrier();
 }
 #endif
+#endif // !defined(USE_IQ_LUT_BUF)
 
 #if defined(DATA_A_IQ2_XXS)
 #define QUANT_K QUANT_K_IQ2_XXS
@@ -1118,6 +1122,7 @@ struct block_iq2_xs_packed16
 };
 
 #if defined(DATA_A_IQ2_XS)
+#if !defined(USE_IQ_LUT_BUF)
 
 const uvec2 iq2xs_grid_const[512] = {
     uvec2(0x08080808, 0x08080808), uvec2(0x0808082b, 0x08080808), uvec2(0x08081919, 0x08080808), uvec2(0x08082b08, 0x08080808),
@@ -1263,6 +1268,7 @@ void init_iq_shmem(uvec3 wgsize)
     barrier();
 }
 #endif
+#endif // !defined(USE_IQ_LUT_BUF)
 
 #if defined(DATA_A_IQ2_XS)
 #define QUANT_K QUANT_K_IQ2_XS
@@ -1292,6 +1298,7 @@ struct block_iq2_s_packed16
 };
 
 #if defined(DATA_A_IQ2_S)
+#if !defined(USE_IQ_LUT_BUF)
 
 const uvec2 iq2s_grid_const[1024] = {
     uvec2(0x08080808, 0x08080808), uvec2(0x0808082b, 0x08080808), uvec2(0x08081919, 0x08080808), uvec2(0x08082b08, 0x08080808),
@@ -1565,6 +1572,7 @@ void init_iq_shmem(uvec3 wgsize)
     barrier();
 }
 #endif
+#endif // !defined(USE_IQ_LUT_BUF)
 
 #if defined(DATA_A_IQ2_S)
 #define QUANT_K QUANT_K_IQ2_S
@@ -1913,7 +1921,7 @@ i32vec2 iq4nl_to_i8x8(uint32_t vui) {
 #endif
 
 #if defined(DATA_A_MXFP4) || defined(DATA_A_NVFP4)
-#if !defined(USE_OCP_FP4)
+#if !defined(USE_OCP_FP4) && !defined(FP4_NO_SHMEM)
 const int8_t kvalues_mxfp4_const[16] = {
     int8_t(0), int8_t(1), int8_t(2), int8_t(3), int8_t(4), int8_t(6), int8_t(8), int8_t(12),
     int8_t(0), int8_t(-1), int8_t(-2), int8_t(-3), int8_t(-4), int8_t(-6), int8_t(-8), int8_t(-12),
@@ -1923,9 +1931,11 @@ shared int8_t kvalues_mxfp4[16];
 #endif
 
 #if defined(DATA_A_NVFP4) && !defined(USE_OCP_FP4)
+#if !defined(FP4_NO_SHMEM)
 // Cover all scale bytes accepted by ggml_validate_row_data.
 // ue4m3_to_fp32_build() masks the exponent and mantissa, but checks the full byte for 0 and 0x7F.
 shared float ue4m3_fp32_lut[256];
+#endif
 
 float ue4m3_to_fp32_build(uint u) {
     if (u == 0u || u == 127u) {
@@ -1941,7 +1951,7 @@ float ue4m3_to_fp32_build(uint u) {
 }
 #endif
 
-#if (defined(DATA_A_MXFP4) || defined(DATA_A_NVFP4)) && !defined(USE_OCP_FP4)
+#if (defined(DATA_A_MXFP4) || defined(DATA_A_NVFP4)) && !defined(USE_OCP_FP4) && !defined(FP4_NO_SHMEM)
 #define NEEDS_INIT_IQ_SHMEM
 void init_iq_shmem(uvec3 wgsize)
 {
@@ -2025,6 +2035,8 @@ floate4m3_t ue4m3_from_bits(uint8_t x) {
 float ue4m3_to_fp32(uint8_t x) {
 #if defined(USE_OCP_FP4)
     return float(ue4m3_from_bits(x));
+#elif defined(FP4_NO_SHMEM)
+    return ue4m3_to_fp32_build(uint(x));
 #else
     return ue4m3_fp32_lut[uint(x)];
 #endif

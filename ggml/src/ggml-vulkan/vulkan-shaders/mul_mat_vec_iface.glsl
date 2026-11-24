@@ -36,3 +36,20 @@ layout (binding = 4) readonly buffer Fuse1 {D_TYPE data_fuse1[];};
 layout (binding = 5) readonly buffer IDS {int data_ids[];};
 #endif
 
+#ifdef USE_IQ_LUT_BUF
+#ifdef MUL_MAT_ID
+#define IQ_LUT_BINDING 6
+#else
+#define IQ_LUT_BINDING 5
+#endif
+#if defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M)
+layout (binding = IQ_LUT_BINDING) readonly buffer IQ_LUT {uint32_t iq1s_grid_gpu[];};
+#elif defined(DATA_A_IQ2_XXS)
+layout (binding = IQ_LUT_BINDING) readonly buffer IQ_LUT {uvec2 iq2xxs_grid[];};
+#elif defined(DATA_A_IQ2_XS)
+layout (binding = IQ_LUT_BINDING) readonly buffer IQ_LUT {uvec2 iq2xs_grid[];};
+#elif defined(DATA_A_IQ2_S)
+layout (binding = IQ_LUT_BINDING) readonly buffer IQ_LUT {uvec2 iq2s_grid[];};
+#endif
+#endif
+

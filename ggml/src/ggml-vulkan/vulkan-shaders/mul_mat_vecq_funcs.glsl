@@ -137,6 +137,19 @@ FLOAT_TYPE mul_q8_1(const int32_t q_sum, const float da, const vec2 dsb, const i
 }
 #endif
 
+#if defined(DATA_A_MXFP4) || defined(DATA_A_NVFP4)
+// Branchless SWAR unpack of 4 FP4 nibbles (in low nibbles of 4 bytes) to packed int8x4 (doubled E2M1).
+int32_t fp4_unpack4(const uint32_t x) {
+    const uint32_t m = x & 0x07070707u;
+    const uint32_t hi_mask = ((x & 0x04040404u) >> 2) * 0xFFu;
+    const uint32_t is7 = (m & (m >> 1) & (m >> 2)) & 0x01010101u;
+    const uint32_t mag = m + ((x & 0x03030303u) & hi_mask) + (is7 << 1);
+    const uint32_t nz = (m | (m >> 1) | (m >> 2)) & 0x01010101u;
+    const uint32_t s = ((x & 0x08080808u) >> 3) & nz;
+    return int32_t((mag ^ (s * 0xFFu)) + s);
+}
+#endif
+
 #if defined(DATA_A_MXFP4)
 // 1-byte loads for mxfp4 blocks (17 bytes)
 i32vec2 repack(uint ib, uint iqs) {
@@ -145,11 +158,8 @@ i32vec2 repack(uint ib, uint iqs) {
                                       data_a[ib].qs[iqs * 4 + 2],
                                       data_a[ib].qs[iqs * 4 + 3]));
 
-    const u8vec4 i_a0 = unpack8( qs       & 0x0F0F0F0F);
-    const u8vec4 i_a1 = unpack8((qs >> 4) & 0x0F0F0F0F);
-
-    return i32vec2(pack32(i8vec4(kvalues_mxfp4[i_a0.x], kvalues_mxfp4[i_a0.y], kvalues_mxfp4[i_a0.z], kvalues_mxfp4[i_a0.w])),
-                   pack32(i8vec4(kvalues_mxfp4[i_a1.x], kvalues_mxfp4[i_a1.y], kvalues_mxfp4[i_a1.z], kvalues_mxfp4[i_a1.w])));
+    return i32vec2(fp4_unpack4( qs       & 0x0F0F0F0Fu),
+                   fp4_unpack4((qs >> 4) & 0x0F0F0F0Fu));
 }
 
 FLOAT_TYPE mul_q8_1(const int32_t q_sum, const float da, const vec2 dsb, const int32_t sum_divisor) {
@@ -165,16 +175,11 @@ FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
     const uint32_t qs0 = data_a_packed32[ib_k].qs[sub * 2u    ];
     const uint32_t qs1 = data_a_packed32[ib_k].qs[sub * 2u + 1u];
 
-    const u8vec4 i_a0 = unpack8( qs0       & 0x0F0F0F0F);
-    const u8vec4 i_a1 = unpack8( qs1       & 0x0F0F0F0F);
-    const u8vec4 i_a2 = unpack8((qs0 >> 4) & 0x0F0F0F0F);
-    const u8vec4 i_a3 = unpack8((qs1 >> 4) & 0x0F0F0F0F);
-
     int32_t q_sum = 0;
-    q_sum += dotPacked4x8EXT(pack32(i8vec4(kvalues_mxfp4[i_a0.x], kvalues_mxfp4[i_a0.y], kvalues_mxfp4[i_a0.z], kvalues_mxfp4[i_a0.w])), cache_b_qs[0]);
-    q_sum += dotPacked4x8EXT(pack32(i8vec4(kvalues_mxfp4[i_a1.x], kvalues_mxfp4[i_a1.y], kvalues_mxfp4[i_a1.z], kvalues_mxfp4[i_a1.w])), cache_b_qs[1]);
-    q_sum += dotPacked4x8EXT(pack32(i8vec4(kvalues_mxfp4[i_a2.x], kvalues_mxfp4[i_a2.y], kvalues_mxfp4[i_a2.z], kvalues_mxfp4[i_a2.w])), cache_b_qs[2]);
-    q_sum += dotPacked4x8EXT(pack32(i8vec4(kvalues_mxfp4[i_a3.x], kvalues_mxfp4[i_a3.y], kvalues_mxfp4[i_a3.z], kvalues_mxfp4[i_a3.w])), cache_b_qs[3]);
+    q_sum += dotPacked4x8EXT(fp4_unpack4( qs0       & 0x0F0F0F0Fu), cache_b_qs[0]);
+    q_sum += dotPacked4x8EXT(fp4_unpack4( qs1       & 0x0F0F0F0Fu), cache_b_qs[1]);
+    q_sum += dotPacked4x8EXT(fp4_unpack4((qs0 >> 4) & 0x0F0F0F0Fu), cache_b_qs[2]);
+    q_sum += dotPacked4x8EXT(fp4_unpack4((qs1 >> 4) & 0x0F0F0F0Fu), cache_b_qs[3]);
 
     const float d = ue4m3_to_fp32(data_a[ib_k].d[sub]) * 0.5f;
     return FLOAT_TYPE(d * float(cache_b_ds.x) * float(q_sum));
