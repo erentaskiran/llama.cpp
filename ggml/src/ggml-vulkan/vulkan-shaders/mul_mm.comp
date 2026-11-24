@@ -36,6 +36,10 @@
 layout (constant_id = 12) const uint MmTypeA = 0;
 #endif
 
+#if (defined(DATA_A_NVFP4) || defined(DATA_A_MXFP4)) && !defined(USE_OCP_FP4)
+#define FP4_NO_SHMEM
+#endif
+
 #include "types.glsl"
 #include "dot_product_funcs.glsl"
 #include "utils.glsl"

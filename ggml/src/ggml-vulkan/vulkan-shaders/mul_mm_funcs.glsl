@@ -315,35 +315,38 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
     store_a(col, k_pair, FLOAT_TYPEV2(bitcastExtractfe2m1EXT(packed, 0u)) * FLOAT_TYPE(d));
     store_a(col, k_pair + 8, FLOAT_TYPEV2(bitcastExtractfe2m1EXT(packed, 4u)) * FLOAT_TYPE(d));
 #else
-    const float d = e8m0_to_fp32(data_a[ib].e) * 0.5;
-    store_a(col, k_pair, FLOAT_TYPEV2(kvalues_mxfp4[vui  & 0xF] * d,
-                                        kvalues_mxfp4[vui2 & 0xF] * d));
-
-    store_a(col, k_pair + 8, FLOAT_TYPEV2(kvalues_mxfp4[vui  >>  4] * d,
-                                        kvalues_mxfp4[vui2 >>  4] * d));
+    const float d = e8m0_to_fp32(data_a[ib].e) * 0.5f;
+    const uint32_t pair = (vui & 0xFFu) | ((vui2 & 0xFFu) << 8);
+    const i8vec4 q0 = unpack8(fp4_unpack4( pair       & 0x0F0Fu));
+    const i8vec4 q1 = unpack8(fp4_unpack4((pair >> 4) & 0x0F0Fu));
+    store_a(col, k_pair,     FLOAT_TYPEV2(float(q0.x) * d, float(q0.y) * d));
+    store_a(col, k_pair + 8, FLOAT_TYPEV2(float(q1.x) * d, float(q1.y) * d));
 
 #endif
 #elif defined(DATA_A_NVFP4)
     const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
-    const uint eff_row = (row & 3) + (row & ~3) * 2;
+    const uint eff_row = (row & 1u) * 2u + (row & ~1u) * 4u;
 
-    const uint ib = idx / 16u;
-    const uint sub = (idx & 0xC) >> 2;
-    const uint iqs = (idx & 0xF) * 2;
-    const uint vui = uint(data_a[ib].qs[iqs]);
-    const uint vui2 = uint(data_a[ib].qs[iqs+1]);
+    const uint ib  = idx / 8u;
+    const uint iq  = idx & 7u;
+    const uint sub = iq >> 1;
+    const uint32_t vui = data_a_packed32[ib].qs[iq];
 
 #ifdef USE_OCP_FP4
     const FLOAT_TYPE d = FLOAT_TYPE(ue4m3_from_bits(data_a[ib].d[sub]));
-    const u8vec2 packed = u8vec2(vui, vui2);
-    store_a(col, eff_row,     FLOAT_TYPEV2(bitcastExtractfe2m1EXT(packed, 0u)) * d);
-    store_a(col, eff_row + 4, FLOAT_TYPEV2(bitcastExtractfe2m1EXT(packed, 4u)) * d);
+    const u8vec4 packed = unpack8(vui);
+    store_a(col, eff_row,     FLOAT_TYPEV2(bitcastExtractfe2m1EXT(packed.xy, 0u)) * d);
+    store_a(col, eff_row + 1, FLOAT_TYPEV2(bitcastExtractfe2m1EXT(packed.zw, 0u)) * d);
+    store_a(col, eff_row + 4, FLOAT_TYPEV2(bitcastExtractfe2m1EXT(packed.xy, 4u)) * d);
+    store_a(col, eff_row + 5, FLOAT_TYPEV2(bitcastExtractfe2m1EXT(packed.zw, 4u)) * d);
 #else
-    const float d = ue4m3_to_fp32(data_a[ib].d[sub]) * 0.5;
-    store_a(col, eff_row,     FLOAT_TYPEV2(kvalues_mxfp4[vui  & 0xF] * d,
-                                            kvalues_mxfp4[vui2 & 0xF] * d));
-    store_a(col, eff_row + 4, FLOAT_TYPEV2(kvalues_mxfp4[vui  >>  4] * d,
-                                            kvalues_mxfp4[vui2 >>  4] * d));
+    const float d = ue4m3_to_fp32(data_a[ib].d[sub]) * 0.5f;
+    const vec4 v0 = vec4(unpack8(fp4_unpack4( vui       & 0x0F0F0F0Fu))) * d;
+    const vec4 v1 = vec4(unpack8(fp4_unpack4((vui >> 4) & 0x0F0F0F0Fu))) * d;
+    store_a(col, eff_row,     FLOAT_TYPEV2(v0.xy));
+    store_a(col, eff_row + 1, FLOAT_TYPEV2(v0.zw));
+    store_a(col, eff_row + 4, FLOAT_TYPEV2(v1.xy));
+    store_a(col, eff_row + 5, FLOAT_TYPEV2(v1.zw));
 #endif
 #else
     if (MmTypeA == GGML_TYPE_Q4_0) {

@@ -1921,6 +1921,17 @@ i32vec2 iq4nl_to_i8x8(uint32_t vui) {
 #endif
 
 #if defined(DATA_A_MXFP4) || defined(DATA_A_NVFP4)
+// Branchless SWAR unpack of 4 FP4 nibbles (in low nibbles of 4 bytes) to packed int8x4 (doubled E2M1).
+int32_t fp4_unpack4(const uint32_t x) {
+    const uint32_t m = x & 0x07070707u;
+    const uint32_t hi_mask = ((x & 0x04040404u) >> 2) * 0xFFu;
+    const uint32_t is7 = (m & (m >> 1) & (m >> 2)) & 0x01010101u;
+    const uint32_t mag = m + ((x & 0x03030303u) & hi_mask) + (is7 << 1);
+    const uint32_t nz = (m | (m >> 1) | (m >> 2)) & 0x01010101u;
+    const uint32_t s = ((x & 0x08080808u) >> 3) & nz;
+    return int32_t((mag ^ (s * 0xFFu)) + s);
+}
+
 #if !defined(USE_OCP_FP4) && !defined(FP4_NO_SHMEM)
 const int8_t kvalues_mxfp4_const[16] = {
     int8_t(0), int8_t(1), int8_t(2), int8_t(3), int8_t(4), int8_t(6), int8_t(8), int8_t(12),

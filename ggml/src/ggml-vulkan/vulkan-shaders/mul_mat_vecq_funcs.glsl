@@ -137,19 +137,6 @@ FLOAT_TYPE mul_q8_1(const int32_t q_sum, const float da, const vec2 dsb, const i
 }
 #endif
 
-#if defined(DATA_A_MXFP4) || defined(DATA_A_NVFP4)
-// Branchless SWAR unpack of 4 FP4 nibbles (in low nibbles of 4 bytes) to packed int8x4 (doubled E2M1).
-int32_t fp4_unpack4(const uint32_t x) {
-    const uint32_t m = x & 0x07070707u;
-    const uint32_t hi_mask = ((x & 0x04040404u) >> 2) * 0xFFu;
-    const uint32_t is7 = (m & (m >> 1) & (m >> 2)) & 0x01010101u;
-    const uint32_t mag = m + ((x & 0x03030303u) & hi_mask) + (is7 << 1);
-    const uint32_t nz = (m | (m >> 1) | (m >> 2)) & 0x01010101u;
-    const uint32_t s = ((x & 0x08080808u) >> 3) & nz;
-    return int32_t((mag ^ (s * 0xFFu)) + s);
-}
-#endif
-
 #if defined(DATA_A_MXFP4)
 // 1-byte loads for mxfp4 blocks (17 bytes)
 i32vec2 repack(uint ib, uint iqs) {
