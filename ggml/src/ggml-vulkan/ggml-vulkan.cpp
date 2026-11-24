@@ -2795,7 +2795,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         // Intel coopmat1 uses a dedicated large-tile config for quant matmul_id.
         std::vector<vk_tile_config> tc_mmq_id = tc_mmq;
         if (cm1_pin) {
-            tc_mmq_id[2] = { { 512, 128, 128, 32, 32, 32, 2, device->coopmat_m, device->coopmat_n, device->coopmat_k, 32 }, { 128, 128, 1 }, 32 };
+            if (device->architecture == INTEL_XE2) {
+                tc_mmq_id[2] = { { 256, 128, 64, 32, 32, 16, 2, device->coopmat_m, device->coopmat_n, device->coopmat_k, 16 }, { 128, 64, 1 }, 32 };
+            } else {
+                tc_mmq_id[2] = { { 512, 128, 128, 32, 32, 32, 2, device->coopmat_m, device->coopmat_n, device->coopmat_k, 32 }, { 128, 128, 1 }, 32 };
+            }
         }
 
         auto cm1_create = [&](vk_matmul_pipeline_key key, const std::vector<vk_tile_config>& tc_base,
