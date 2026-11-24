@@ -39,6 +39,9 @@ layout (constant_id = 12) const uint MmTypeA = 0;
 #if (defined(DATA_A_NVFP4) || defined(DATA_A_MXFP4)) && !defined(USE_OCP_FP4)
 #define FP4_NO_SHMEM
 #endif
+#if defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S)
+#define USE_IQ_LUT_BUF
+#endif
 
 #include "types.glsl"
 #include "dot_product_funcs.glsl"
@@ -133,6 +136,23 @@ layout (binding = 3) writeonly buffer S {D_TYPE data_s[];};
 #ifdef MUL_MAT_ID
 layout (binding = 3) readonly buffer IDS {int data_ids[];};
 layout (binding = 4) readonly buffer RowMap {uint data_row_map[];};
+#endif
+
+#ifdef USE_IQ_LUT_BUF
+#ifdef MUL_MAT_ID
+#define IQ_LUT_BINDING 5
+#else
+#define IQ_LUT_BINDING 4
+#endif
+#if defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M)
+layout (binding = IQ_LUT_BINDING) readonly buffer IQLut { uint iq1s_grid_gpu[]; };
+#elif defined(DATA_A_IQ2_XXS)
+layout (binding = IQ_LUT_BINDING) readonly buffer IQLut { uvec2 iq2xxs_grid[]; };
+#elif defined(DATA_A_IQ2_XS)
+layout (binding = IQ_LUT_BINDING) readonly buffer IQLut { uvec2 iq2xs_grid[]; };
+#elif defined(DATA_A_IQ2_S)
+layout (binding = IQ_LUT_BINDING) readonly buffer IQLut { uvec2 iq2s_grid[]; };
+#endif
 #endif
 
 layout (push_constant) uniform parameter

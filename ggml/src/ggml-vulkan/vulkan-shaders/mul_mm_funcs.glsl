@@ -82,6 +82,15 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
     const uint qs = data_a[ib].qs[ib8];
     const float dl = d * (2 * bitfieldExtract(qh, 12, 3) + 1);
     const float delta = ((qh & 0x8000) != 0) ? -IQ1S_DELTA : IQ1S_DELTA;
+#ifdef USE_IQ_LUT_BUF
+    const uint g = iq1s_grid_gpu[qs | (bitfieldExtract(qh, 3 * int(ib8 & 3), 3) << 8)];
+    const vec4 g_lo = vec4(unpack8(g & 0x0F0F0F0Fu)) + (delta - 1.0f);
+    const vec4 g_hi = vec4(unpack8((g >> 4) & 0x0F0F0F0Fu)) + (delta - 1.0f);
+    store_a(col, k_pair + 0, FLOAT_TYPEV2(dl * g_lo.xy));
+    store_a(col, k_pair + 1, FLOAT_TYPEV2(dl * g_lo.zw));
+    store_a(col, k_pair + 2, FLOAT_TYPEV2(dl * g_hi.xy));
+    store_a(col, k_pair + 3, FLOAT_TYPEV2(dl * g_hi.zw));
+#else
     const int16_t grid = int16_t(iq1s_grid[qs | (bitfieldExtract(qh, 3 * int(ib8 & 3), 3) << 8)]);
 
     [[unroll]] for (int k = 0; k < 4; ++k) {
@@ -89,6 +98,7 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
                                             dl * (bitfieldExtract(grid, 4 * k + 2, 2) + delta)));
 
     }
+#endif
 #elif defined(DATA_A_IQ1_M)
     const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
     const uint k_pair = row * LOAD_VEC_A / 2;
@@ -105,6 +115,15 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
     const uint qh = data_a[ib].qh[ib16] >> (4 * (ib8 & 1));
     const float dl = d * (2 * bitfieldExtract(sc, 3 * int(ib16 & 3), 3) + 1);
     const float delta = ((qh & 8) != 0) ? -IQ1M_DELTA : IQ1M_DELTA;
+#ifdef USE_IQ_LUT_BUF
+    const uint g = iq1s_grid_gpu[qs | ((qh & 7) << 8)];
+    const vec4 g_lo = vec4(unpack8(g & 0x0F0F0F0Fu)) + (delta - 1.0f);
+    const vec4 g_hi = vec4(unpack8((g >> 4) & 0x0F0F0F0Fu)) + (delta - 1.0f);
+    store_a(col, k_pair + 0, FLOAT_TYPEV2(dl * g_lo.xy));
+    store_a(col, k_pair + 1, FLOAT_TYPEV2(dl * g_lo.zw));
+    store_a(col, k_pair + 2, FLOAT_TYPEV2(dl * g_hi.xy));
+    store_a(col, k_pair + 3, FLOAT_TYPEV2(dl * g_hi.zw));
+#else
     const int16_t grid = int16_t(iq1s_grid[qs | ((qh & 7) << 8)]);
 
     [[unroll]] for (int k = 0; k < 4; ++k) {
@@ -112,6 +131,7 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
                                             dl * (bitfieldExtract(grid, 4 * k + 2, 2) + delta)));
 
     }
+#endif
 #elif defined(DATA_A_IQ2_XXS)
     const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
     const uint k_pair = row * LOAD_VEC_A / 2;
