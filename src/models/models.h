@@ -2502,7 +2502,7 @@ struct llama_model_inkling2 : public llama_model_base {
     llama_model_inkling2(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
-    uint32_t graph_nodes_per_tensor() const override { return 32; }
+    uint32_t graph_nodes_per_tensor() const override { return 48; }
 
     // the layers stored in the file
     virtual int n_layer_phys() const { return hparams.n_layer(); }
@@ -2556,6 +2556,9 @@ struct llama_model_inkling2 : public llama_model_base {
 
         std::map<ggml_tensor *, ggml_tensor *>                normed_block;
         std::map<std::vector<ggml_tensor *>, ggml_tensor *>   normed_prefix;
+        std::vector<ggml_tensor *>                            full_pos_chunks;
+        std::vector<ggml_tensor *>                            full_mask_chunks;
+        ggml_tensor *                                         full_zero_sinks = nullptr;
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
