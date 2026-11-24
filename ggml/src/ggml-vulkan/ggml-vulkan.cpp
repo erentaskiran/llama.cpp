@@ -1236,9 +1236,14 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
     result.path = FA_SCALAR;
 
     if (device->vendor_id == VK_VENDOR_ID_INTEL) {
-        // Disable subgroup use due to performance issues when enforcing subgroup sizes
-        result.subgroup_size = 32;
-        result.disable_subgroups = true;
+        if (device->architecture == INTEL_XE2 && n_rows > 1 && n_rows <= 3) {
+            result.subgroup_size = 16;
+            result.disable_subgroups = false;
+        } else {
+            // Disable subgroup use due to performance issues when enforcing subgroup sizes
+            result.subgroup_size = 32;
+            result.disable_subgroups = true;
+        }
     } else if (device->vendor_id == VK_VENDOR_ID_AMD && device->architecture != AMD_GCN) {
         result.subgroup_size = n_rows < 4 ? 32 : device->subgroup_size;
     } else {
@@ -1254,6 +1259,8 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
 
     if (result.subgroup_size > 32 && (n_rows < 4 || hsk < (result.row_split == 1 ? 128 : 64))) {
         result.workgroup_size = result.subgroup_size * 2;
+    } else if (device->architecture == INTEL_XE2 && result.subgroup_size == 16 && result.row_split == 1 && n_rows > 1) {
+        result.workgroup_size = n_kv < 4096 ? 128 : 64;
     } else {
         result.workgroup_size = result.subgroup_size * 4;
     }
@@ -1415,6 +1422,8 @@ static vk_fa_tuning_params get_fa_tuning_params_coopmat2(const vk_device& device
     return result;
 }
 
+static bool ggml_vk_fa_scalar_uses_mmq(const vk_device& device, ggml_type k_type, ggml_type v_type);
+
 vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, uint32_t hsv, uint32_t n_rows, uint32_t n_kv, ggml_type k_type, ggml_type v_type, bool f32acc, uint32_t qk_ratio, bool allow_flip) {
     FaCodePath path = device->coopmat2 ? FA_COOPMAT2 :
                       device->coopmat1_fa_support ? FA_COOPMAT1 : FA_SCALAR;
@@ -1447,8 +1456,9 @@ vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, 
         }
     }
 
-    // scalar is faster than coopmat when N==1
-    if (n_rows == 1 && (path == FA_COOPMAT1 || path == FA_COOPMAT2)) {
+    // scalar is faster than coopmat when N==1 (or small GQA decode on Xe2 with MMQ int8 dp4a)
+    if ((n_rows == 1 || (device->architecture == INTEL_XE2 && n_rows <= 3 && ggml_vk_fa_scalar_uses_mmq(device, k_type, v_type))) &&
+        (path == FA_COOPMAT1 || path == FA_COOPMAT2)) {
         path = FA_SCALAR;
     }
 
