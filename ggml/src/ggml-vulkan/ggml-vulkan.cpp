@@ -7681,6 +7681,8 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_IQ4_XS:
             return false;
+        case GGML_TYPE_Q8_0:
+            return device->architecture != vk_device_architecture::INTEL_XE2;
         default:
             return true;
         }
