@@ -216,11 +216,13 @@ void init_indices()
     q_stride = p.gqa_ratio > 1 ? (p.nb02 / 4) : p.nb01;
     k_stride = p.nb11;
     v_stride = p.nb21;
-    // When using grouped query attention, all rows use the same mask (stride 0).
+    // When using grouped query attention, all rows use the same mask (stride 0)
+    // unless the mask has per-head rows (nem2 > 1), where consecutive query heads
+    // are separated by nem1 * KV elements.
     // "p.gqa_ratio >> 16" is just a roundabout way of writing zero
     // that prevents the compiler from folding the "&" through the select
     // and breaking the alignment detection.
-    m_stride = (p.gqa_ratio > 1) ? (p.gqa_ratio >> 16) : KV;
+    m_stride = (p.gqa_ratio > 1) ? ((p.nem2 > 1) ? (p.nem1 * KV) : (p.gqa_ratio >> 16)) : KV;
 
     // Sparse: the tile shares one mask row (gqa heads, or Br==1). split_k
     // partitions the n_kv_max blocks.
