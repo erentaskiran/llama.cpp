@@ -30,6 +30,8 @@ const bool Q_IN_REGS       = (Flags & 32) != 0;
 // coopmat1: subgroups own Q rows, O in coopmat accumulators. K/V staged in LDS, or loaded from global memory with FLIP_DIRECT.
 const bool FLIP            = (Flags & 64) != 0;
 const bool FLIP_DIRECT     = (Flags & 128) != 0;
+// Fused Inkling 2 relative-position bias: binding 3 is 1-head raw mask, bindings 8/9/10 are tab/s/pos.
+const bool USE_RELBIAS     = (Flags & 256) != 0;
 
 // Round up head sizes to a multiple of 16, for coopmat1/coopmat2 paths
 const uint32_t HSK_pad = (HSK + 15) & ~15;
@@ -193,14 +195,14 @@ void init_indices()
     // When not using grouped query attention, all rows share the same iq2, equal to gl_WorkGroupID.y.
     // When using grouped query attention, each workgroup does gqa_ratio consecutive values of iq2.
     iq2 = gl_WorkGroupID.y * p.gqa_ratio;
-    iq3 = gl_WorkGroupID.z;
+    iq3 = USE_RELBIAS ? 0u : gl_WorkGroupID.z;
 
     // broadcast factors
     rk2 = p.neq2/p.nek2;
-    rk3 = p.neq3/p.nek3;
+    rk3 = USE_RELBIAS ? 1u : (p.neq3/p.nek3);
 
     rv2 = p.neq2/p.nev2;
-    rv3 = p.neq3/p.nev3;
+    rv3 = USE_RELBIAS ? 1u : (p.neq3/p.nev3);
 
     // k indices
     ik3 = iq3 / rk3;
@@ -222,7 +224,7 @@ void init_indices()
     // "p.gqa_ratio >> 16" is just a roundabout way of writing zero
     // that prevents the compiler from folding the "&" through the select
     // and breaking the alignment detection.
-    m_stride = (p.gqa_ratio > 1) ? ((p.nem2 > 1) ? (p.nem1 * KV) : (p.gqa_ratio >> 16)) : KV;
+    m_stride = USE_RELBIAS ? p.nev3 : ((p.gqa_ratio > 1) ? ((p.nem2 > 1) ? (p.nem1 * KV) : (p.gqa_ratio >> 16)) : KV);
 
     // Sparse: the tile shares one mask row (gqa heads, or Br==1). split_k
     // partitions the n_kv_max blocks.

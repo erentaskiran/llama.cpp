@@ -413,12 +413,13 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         const int64_t max_rel_elems = 131072LL * 16LL;
         const int64_t chunk_size    = std::max<int64_t>(16, (max_rel_elems / std::max<int64_t>(n_kv, 1)) & ~15LL);
 
+        if (!full_zero_sinks) {
+            full_zero_sinks = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_head), 0.0f);
+            ggml_build_forward_expand(gf, full_zero_sinks);
+        }
+
         if (!is_swa && n_stream == 1 && !cparams.training && n_tokens > chunk_size) {
             ggml_tensor * raw_mask = attn->self_attn_mask.raw;
-            if (!full_zero_sinks) {
-                full_zero_sinks = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_head), 0.0f);
-                ggml_build_forward_expand(gf, full_zero_sinks);
-            }
             if (full_pos_chunks.empty()) {
                 for (int64_t off = 0; off < n_tokens; off += chunk_size) {
                     const int64_t len = std::min(chunk_size, n_tokens - off);
@@ -491,11 +492,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             kq_b = ggml_cont(ctx0, ggml_permute(ctx0, kq_b, 2, 0, 1, 3));
             cb(kq_b, "kq_b", il);
 
-            sinks = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_head), 0.0f);
-
             cur = build_attn(inp,
                     nullptr, nullptr, nullptr,
-                    Qcur, Kcur, Vcur, kq_b, sinks, 1.0f/sqrtf(n_embd_head), il);
+                    Qcur, Kcur, Vcur, kq_b, full_zero_sinks, 1.0f/sqrtf(n_embd_head), il);
         }
 
         cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, inputs[0])));

@@ -41,6 +41,9 @@ layout (binding = 1) readonly buffer KV4 {f16vec4 data_kv4[];};
 layout (binding = 2) readonly buffer V {float16_t data_v[];};
 layout (binding = 2) readonly buffer VV4 {f16vec4 data_vv4[];};
 layout (binding = 3) readonly buffer M {float16_t data_m[];};
+layout (binding = 8) readonly buffer RbTab {float data_rb_tab[];};
+layout (binding = 9) readonly buffer RbS {float data_rb_s[];};
+layout (binding = 10) readonly buffer RbPos {int32_t data_rb_pos[];};
 
 // If SubGroupSize is set to 0 then only use shmem reductions
 const uint32_t tmpsh_size = (SubGroupSize > 0) ? (row_split == 1 ? num_subgroups * D_split : num_subgroups) : WorkGroupSize;
@@ -166,7 +169,7 @@ void main() {
     }
 
     // ALiBi
-    if (p.max_bias > 0.0f) {
+    if (!USE_RELBIAS && p.max_bias > 0.0f) {
         [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
             slope[r] = perElemOpComputeSlope(tile_row(r), col_tid, ACC_TYPE(0), iq2);
         }
@@ -180,7 +183,7 @@ void main() {
     uint32_t k_offset = (ik2*p.nb12 + ik3*p.nb13) / FaBlockBytesK;
     uint32_t v_offset = (iv2*p.nb22 + iv3*p.nb23) / FaBlockBytesV;
     uint32_t m_offset = gqa_iq1*KV;
-    if (p.nem2 != 1 || p.nem3 != 1) {
+    if (!USE_RELBIAS && (p.nem2 != 1 || p.nem3 != 1)) {
         m_offset += ((iq3 % p.nem3) * p.nem2 + (iq2 % p.nem2)) * p.nem1 * KV;
         mo_offset += ((iq3 % p.nem3) * p.nem2 + (iq2 % p.nem2)) * CEIL_DIV(p.nem1, Br) * mo_stride;
     }
@@ -201,10 +204,10 @@ void main() {
                 // skip this block
                 continue;
             }
-            // Only load if the block is not all zeros
-            if (mask_opt_bits != MASK_OPT_ALL_ZERO) {
+            // Only load if the block is not all zeros (or when fusing relbias on top of raw mask)
+            if (USE_RELBIAS || mask_opt_bits != MASK_OPT_ALL_ZERO) {
                 uint32_t m_row_limit = (p.gqa_ratio > 1) ? N : p.nem1;
-                bool nem1_bounds_check = (p.gqa_ratio > 1) ? (p.nem2 > 1 && N < Br) : ((p.nem1 % Br) != 0);
+                bool nem1_bounds_check = (p.gqa_ratio > 1) ? ((USE_RELBIAS || p.nem2 > 1) && N < Br) : ((p.nem1 % Br) != 0);
 
                 float max_mask = NEG_FLT_MAX_OVER_2;
                 barrier();
@@ -215,7 +218,31 @@ void main() {
                         uint32_t kcol;
                         bool kv_active = fa_kv_index(j * Bc + c, kcol);
                         if (kv_active && (!nem1_bounds_check || i * Br + r < m_row_limit)) {
-                            FLOAT_TYPE m = FLOAT_TYPE(data_m[m_offset + (i * Br + r) * m_stride + kcol]);
+                            FLOAT_TYPE m;
+                            if (USE_RELBIAS) {
+                                const uint32_t rb_n_rows   = floatBitsToUint(p.max_bias);
+                                const uint32_t rb_tab_s1   = floatBitsToUint(p.logit_softcap);
+                                const uint32_t rb_tab_s2   = floatBitsToUint(p.m0);
+                                const uint32_t rb_pos_s1   = floatBitsToUint(p.m1);
+                                const uint32_t rb_tab_off  = p.nem2;
+                                const uint32_t rb_pos_off  = p.nem3;
+                                const uint32_t rb_s_off    = p.neq3;
+                                const uint32_t rb_mask_off = p.nek3;
+                                const uint32_t rb_mask_s1  = p.nev3;
+                                const uint32_t t = (p.gqa_ratio > 1) ? gqa_iq1 : (i * Br + r);
+                                const uint32_t h = (p.gqa_ratio > 1) ? (iq2 + r) : iq2;
+                                const float raw_m = (mask_opt_bits == MASK_OPT_ALL_ZERO) ? 0.0f : float(data_m[rb_mask_off + t * rb_mask_s1 + kcol]);
+                                if (raw_m <= NEG_FLT_MAX_OVER_2) {
+                                    m = FLOAT_TYPE(raw_m);
+                                } else {
+                                    const int32_t d_raw = data_rb_pos[rb_pos_off + t * rb_pos_s1 + kcol];
+                                    const uint32_t d = uint32_t(clamp(d_raw, 0, int32_t(rb_n_rows) - 1));
+                                    const float b = data_rb_tab[rb_tab_off + t * rb_tab_s2 + h * rb_tab_s1 + d] - data_rb_s[rb_s_off + t * p.neq2 + h];
+                                    m = FLOAT_TYPE(b + raw_m);
+                                }
+                            } else {
+                                m = FLOAT_TYPE(data_m[m_offset + (i * Br + r) * m_stride + kcol]);
+                            }
                             masksh[c * masksh_stride + r] = m;
                             max_mask = max(max_mask, float(m));
                         } else {
@@ -453,7 +480,7 @@ void main() {
             }
         }
 
-        if (MASK_ENABLE && mask_opt_bits != MASK_OPT_ALL_ZERO) {
+        if (MASK_ENABLE && (USE_RELBIAS || mask_opt_bits != MASK_OPT_ALL_ZERO)) {
             [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
                 [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
                     FLOAT_TYPE mvf = masksh[(c * cols_per_iter + col_tid) * masksh_stride + tile_row(r)];

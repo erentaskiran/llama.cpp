@@ -1329,6 +1329,13 @@ enum ggml_vk_inkling2_type {
     GGML_VK_INKLING2_CTRL_NORM,
     GGML_VK_INKLING2_CTRL_TAIL,
     GGML_VK_INKLING2_RELBIAS,
+    GGML_VK_INKLING2_RELBIAS_FA,
+};
+
+struct vk_fa_relbias_params {
+    const ggml_tensor * tab;
+    const ggml_tensor * s;
+    const ggml_tensor * pos;
 };
 
 struct ggml_vk_inkling2_args {

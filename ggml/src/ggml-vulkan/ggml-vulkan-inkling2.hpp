@@ -76,6 +76,7 @@ static const char * ggml_vk_inkling2_name(ggml_vk_inkling2_type type) {
         case GGML_VK_INKLING2_CTRL_NORM:  return "INKLING2_CTRL_NORM";
         case GGML_VK_INKLING2_CTRL_TAIL:  return "INKLING2_CTRL_TAIL";
         case GGML_VK_INKLING2_RELBIAS:    return "INKLING2_RELBIAS";
+        case GGML_VK_INKLING2_RELBIAS_FA: return "INKLING2_RELBIAS_FA";
         default:                          return nullptr;
     }
 }
@@ -1376,6 +1377,45 @@ static bool ggml_vk_inkling2_match_relbias(const ggml_cgraph * cgraph, int i,
         return false;
     }
 
+    if (i + n_nodes < cgraph->n_nodes) {
+        ggml_tensor * fa = cgraph->nodes[i + n_nodes];
+        const int expected_uses = (dst->op == GGML_OP_CPY && dst->src[1] == dst) ? 2 : 1;
+        if (fa->op == GGML_OP_FLASH_ATTN_EXT &&
+            fa->src[3] == dst &&
+            ggml_node_get_use_count(cgraph, i + n_nodes - 1) == expected_uses &&
+            !(dst->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+            (fa->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+            dst->type == GGML_TYPE_F16 &&
+            mask->type == GGML_TYPE_F16 &&
+            fa->src[0]->type == GGML_TYPE_F32 &&
+            fa->type == GGML_TYPE_F32 &&
+            fa->src[0]->ne[1] == n_tok &&
+            fa->src[0]->ne[2] == n_head &&
+            fa->src[0]->ne[3] == 1 &&
+            fa->src[1]->ne[1] == n_kv &&
+            fa->src[1]->ne[3] == 1 &&
+            fa->src[2]->ne[1] == n_kv &&
+            fa->src[2]->ne[3] == 1 &&
+            ggml_get_op_params_f32(fa, 1) == 0.0f &&
+            ggml_get_op_params_f32(fa, 2) == 0.0f &&
+            ggml_get_op_params_i32(fa, 4) == 0 &&
+            ggml_vk_inkling2_outside(cgraph, i, n_nodes + 1, { tab, s, pos, mask, fa->src[0], fa->src[1], fa->src[2], fa->src[4] }) &&
+            (!check_data || (!ggml_vk_tensors_overlap(fa, tab, false) &&
+                             !ggml_vk_tensors_overlap(fa, s, false) &&
+                             !ggml_vk_tensors_overlap(fa, pos, false) &&
+                             !ggml_vk_tensors_overlap(fa, mask, false)))) {
+            args.type       = GGML_VK_INKLING2_RELBIAS_FA;
+            args.n_nodes    = n_nodes + 1;
+            args.write_mask = 1ULL << n_nodes;
+            args.dst        = fa;
+            args.src[0]     = tab;
+            args.src[1]     = s;
+            args.src[2]     = pos;
+            args.src[3]     = mask;
+            return true;
+        }
+    }
+
     if (check_data) {
         if (ggml_vk_tensors_overlap(dst, pos, false) || ggml_vk_tensors_overlap(dst, mask, false)) {
             return false;
@@ -1532,6 +1572,16 @@ static void ggml_vk_inkling2_dispatch(ggml_backend_vk_context * ctx, vk_context 
         case GGML_VK_INKLING2_RELBIAS:
             ggml_vk_inkling2_relbias(ctx, subctx, ctx->fused_inkling2);
             break;
+        case GGML_VK_INKLING2_RELBIAS_FA: {
+            ggml_tensor * fa = ctx->fused_inkling2.dst;
+            vk_fa_relbias_params rb = {
+                ctx->fused_inkling2.src[0],
+                ctx->fused_inkling2.src[1],
+                ctx->fused_inkling2.src[2],
+            };
+            ggml_vk_flash_attn(ctx, subctx, fa->src[0], fa->src[1], fa->src[2], ctx->fused_inkling2.src[3], fa->src[4], fa, &rb);
+            break;
+        }
         default:
             GGML_ABORT("unknown inkling2 fused op");
     }
