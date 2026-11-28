@@ -413,8 +413,8 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         ggml_tensor * table = ggml_mul_mat(ctx0, rel_bias_pad, Rcur);
 
         // Cap materialized full-attention per-head relative-bias mask size (n_kv x n_chunk x n_head)
-        // so large ubatches (256/512) fit in VRAM even at 128K context while preserving exact math and relbias fusion.
-        const int64_t max_rel_elems = 131072LL * 16LL;
+        // so large ubatches (256/512) fit in VRAM even at 128K context while minimizing chunk overhead up to ~40K.
+        const int64_t max_rel_elems = (n_kv <= 40960) ? (131072LL * 64LL) : (131072LL * 16LL);
         const int64_t chunk_size    = std::max<int64_t>(16, (max_rel_elems / std::max<int64_t>(n_kv, 1)) & ~15LL);
 
         if (!full_zero_sinks) {
