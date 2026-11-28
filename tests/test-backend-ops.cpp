@@ -12011,6 +12011,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         if (n_tok == 1) {
             test_cases.emplace_back(new test_inkling2(test_inkling2::MIX,  2302, 1, 9, 3));
             test_cases.emplace_back(new test_inkling2(test_inkling2::CTRL, 2302, 1, 64, 0));
+            test_cases.emplace_back(new test_inkling2(test_inkling2::CTRL, 2304, 1, 63, 0));
         }
         test_cases.emplace_back(new test_inkling2(test_inkling2::RELBIAS, 16, n_tok, 24, 256));
         test_cases.emplace_back(new test_inkling2(test_inkling2::RELBIAS, 16, n_tok, 24, 1024 + n_tok));

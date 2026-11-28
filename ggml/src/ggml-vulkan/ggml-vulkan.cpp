@@ -1339,7 +1339,9 @@ static vk_fa_tuning_params get_fa_tuning_params_coopmat1(const vk_device& device
 
     const bool has_16x16x16 = f32acc ? device->coopmat_support_16x16x16_f32acc : device->coopmat_support_16x16x16_f16acc;
     const bool has_8x16x16  = f32acc ? device->coopmat_support_8x16x16_f32acc  : device->coopmat_support_8x16x16_f16acc;
-    const bool use_m8 = !has_16x16x16 && has_8x16x16;
+    const bool can_sg16     = device->vendor_id == VK_VENDOR_ID_INTEL && device->subgroup_size_control &&
+                              device->subgroup_min_size <= 16 && device->subgroup_max_size >= 16;
+    const bool use_m8 = !has_16x16x16 && has_8x16x16 && can_sg16;
 
     // Halves K/V re-reads; only wins on UMA, regresses on discrete RDNA4
     const bool double_block_rows = device->uma &&
@@ -1347,9 +1349,7 @@ static vk_fa_tuning_params get_fa_tuning_params_coopmat1(const vk_device& device
     result.block_rows = double_block_rows ? 2 * coopmat_block_rows : coopmat_block_rows;
     result.block_cols = coopmat_block_cols * num_subgroups;
     result.row_split = num_subgroups;
-    result.subgroup_size = (use_m8 && device->vendor_id == VK_VENDOR_ID_INTEL && device->subgroup_size_control &&
-                            device->subgroup_min_size <= 16 && device->subgroup_max_size >= 16)
-                           ? 16u : device->subgroup_size;
+    result.subgroup_size = use_m8 ? 16u : device->subgroup_size;
     result.workgroup_size = num_subgroups * result.subgroup_size;
     if (use_m8) {
         allow_flip = false;
@@ -1399,8 +1399,9 @@ static vk_fa_tuning_params get_fa_tuning_params_coopmat1(const vk_device& device
         result.limit_occupancy_shmem = 14 * 1024 / 16;
     }
 
-    // non-flip shader handles at most two row tiles
+    // non-flip shader handles at most two row tiles; CM_M=8 O^T staging in sfsh requires Bc >= row_split * 16
     GGML_ASSERT(result.flip || result.block_rows <= 2 * coopmat_block_rows);
+    GGML_ASSERT(!use_m8 || result.block_cols >= result.row_split * 16);
 
     return result;
 }
@@ -1452,8 +1453,10 @@ vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, 
     }
 
     if (path == FA_COOPMAT1) {
-        bool shape_ok = (f32acc && (device->coopmat_support_16x16x16_f32acc || device->coopmat_support_8x16x16_f32acc)) ||
-                        (!f32acc && (device->coopmat_support_16x16x16_f16acc || device->coopmat_support_8x16x16_f16acc));
+        const bool can_sg16 = device->vendor_id == VK_VENDOR_ID_INTEL && device->subgroup_size_control &&
+                              device->subgroup_min_size <= 16 && device->subgroup_max_size >= 16;
+        bool shape_ok = (f32acc && (device->coopmat_support_16x16x16_f32acc || (can_sg16 && device->coopmat_support_8x16x16_f32acc))) ||
+                        (!f32acc && (device->coopmat_support_16x16x16_f16acc || (can_sg16 && device->coopmat_support_8x16x16_f16acc)));
         vk_fa_tuning_params params = get_fa_tuning_params_coopmat1(device, hsk, hsv, n_rows, n_kv, k_type, v_type, f32acc, qk_ratio, allow_flip);
         bool shmem_ok = ggml_vk_flash_attn_coopmat_shmem_support(device, params, hsk, hsv, f32acc, k_type, v_type);
         if (!shmem_ok && params.flip) {
@@ -2426,7 +2429,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
             const bool bf16_kv = fa.first.k_type == GGML_TYPE_BF16;
             const bool flip = (fa.first.flags & 64) != 0;
-            const bool use_m8 = !(f32acc ? device->coopmat_support_16x16x16_f32acc : device->coopmat_support_16x16x16_f16acc);
+            const bool use_m8 = !(f32acc ? device->coopmat_support_16x16x16_f32acc : device->coopmat_support_16x16x16_f16acc) &&
+                                 (f32acc ? device->coopmat_support_8x16x16_f32acc  : device->coopmat_support_8x16x16_f16acc);
 
             const void * spv_data;
             size_t spv_size;
@@ -4221,7 +4225,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_inkling2_mix[2][3],       "inkling2_mix_s16_q4_f32",  inkling2_mix_s16_q4_f32_len,  inkling2_mix_s16_q4_f32_data,  "main", 4, sizeof(vk_op_inkling2_mix_push_constants),         {1, 1, 1},   {}, 1);
     if (device->subgroup_arithmetic && device->subgroup_require_full_support &&
         device->subgroup_min_size >= 16 &&
-        device->properties.limits.maxComputeWorkGroupInvocations >= 1024) {
+        device->properties.limits.maxComputeWorkGroupInvocations >= 1024 &&
+        device->properties.limits.maxComputeWorkGroupSize[0] >= 1024 &&
+        device->properties.limits.maxComputeSharedMemorySize >= 17408) {
 #define INK_MIX_SG(S, SI, Q) \
         ggml_vk_create_pipeline(device, device->pipeline_inkling2_mix_sg[SI][Q - 1], "inkling2_mix_sg_s" #S "_q" #Q "_f32", \
             inkling2_mix_sg_s##S##_q##Q##_f32_len, inkling2_mix_sg_s##S##_q##Q##_f32_data, "main", 4, \
@@ -4233,7 +4239,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     }
     ggml_vk_create_pipeline(device, device->pipeline_inkling2_ctrl_down_f32,   "inkling2_ctrl_down_f32",   inkling2_ctrl_down_f32_len,   inkling2_ctrl_down_f32_data,   "main", 4, sizeof(vk_op_inkling2_ctrl_down_push_constants),   {1, 1, 1},   {}, 1);
     if (device->subgroup_arithmetic && device->subgroup_require_full_support &&
-        device->properties.limits.maxComputeWorkGroupInvocations >= 512) {
+        device->subgroup_min_size >= 8 &&
+        device->properties.limits.maxComputeWorkGroupInvocations >= 512 &&
+        device->properties.limits.maxComputeWorkGroupSize[0] >= 512) {
         ggml_vk_create_pipeline(device, device->pipeline_inkling2_ctrl_down_sg_f32, "inkling2_ctrl_down_sg_f32",
             inkling2_ctrl_down_sg_f32_len, inkling2_ctrl_down_sg_f32_data, "main", 4,
             sizeof(vk_op_inkling2_ctrl_down_push_constants), {1, 1, 1}, {512}, 1, false, true);
@@ -9210,9 +9218,9 @@ bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_
     const uint32_t slope = Br * acctype;
     const uint32_t rb_s_sh = Br * sizeof(float);
 
-    uint32_t pvsh = 0;
+    const uint32_t pvsh_elem_size = (k_type == GGML_TYPE_BF16) ? 16u : f16vec4;
+    uint32_t pvsh = cm_m8 ? pvsh_elem_size : 0u;
     if (!cm_m8 && Br <= MatBr) {
-        const uint32_t pvsh_elem_size = (k_type == GGML_TYPE_BF16) ? 16u : f16vec4;
         const uint32_t osh_stride = params.row_split * MatBr / 4;
         pvsh = Br * osh_stride * pvsh_elem_size;
     }
