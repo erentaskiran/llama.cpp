@@ -912,7 +912,14 @@ static void ggml_vk_inkling2_mix(ggml_backend_vk_context * ctx, vk_context & sub
 
     const int s_idx = n_states <= 4u ? 0 : (n_states <= 8u ? 1 : 2);
     const int q_idx = static_cast<int>(n_q - 1u);
-    vk_pipeline & pipeline = ctx->device->pipeline_inkling2_mix[s_idx][q_idx];
+    const bool vec4_ok = (n % 4u) == 0 &&
+                         ((p_off | x_off | q_off | dst_off) & 3u) == 0 &&
+                         (p->nb[1] % 16) == 0 && (p->nb[2] % 16) == 0 &&
+                         (x->nb[2] % 16) == 0 && (q->nb[1] % 16) == 0;
+    vk_pipeline pipeline = ctx->device->pipeline_inkling2_mix[s_idx][q_idx];
+    if (n_tok <= GGML_VK_INKLING2_MIX_SG_MAX_TOK && vec4_ok && ctx->device->pipeline_inkling2_mix_sg[s_idx][q_idx]) {
+        pipeline = ctx->device->pipeline_inkling2_mix_sg[s_idx][q_idx];
+    }
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 
     vk_op_inkling2_mix_push_constants pc = {
@@ -1000,19 +1007,24 @@ static void ggml_vk_inkling2_ctrl_down(ggml_backend_vk_context * ctx, vk_context
     vk_subbuffer w_buf   = ggml_vk_inkling2_subbuf(ctx, w, w_off);
     vk_subbuffer dst_buf = ggml_vk_inkling2_subbuf(ctx, dst, dst_off);
 
-    vk_pipeline & pipeline = ctx->device->pipeline_inkling2_ctrl_down_f32;
+    const uint32_t a_s1 = static_cast<uint32_t>(a->nb[1] / sizeof(float));
+    const uint32_t b_s1 = static_cast<uint32_t>(b->nb[1] / sizeof(float));
+    const uint32_t w_s1 = static_cast<uint32_t>(w->nb[1] / sizeof(float));
+    const bool vec4_ok = (n % 4u) == 0 && ((a_off | b_off | w_off | a_s1 | b_s1 | w_s1) & 3u) == 0;
+    const bool use_sg  = vec4_ok && ctx->device->pipeline_inkling2_ctrl_down_sg_f32;
+    vk_pipeline pipeline = use_sg ? ctx->device->pipeline_inkling2_ctrl_down_sg_f32
+                                  : ctx->device->pipeline_inkling2_ctrl_down_f32;
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 
     vk_op_inkling2_ctrl_down_push_constants pc = {
         n, n_out, n_tok,
         a_off, b_off, w_off, dst_off,
-        static_cast<uint32_t>(a->nb[1] / sizeof(float)),
-        static_cast<uint32_t>(b->nb[1] / sizeof(float)),
-        static_cast<uint32_t>(w->nb[1] / sizeof(float)),
+        a_s1, b_s1, w_s1,
         ggml_get_op_params_f32(args.node[0], 0),
         ggml_get_op_params_f32(args.node[1], 0),
     };
-    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a_buf, b_buf, w_buf, dst_buf }, pc, { n_out, n_tok, 1u });
+    const uint32_t gx = use_sg ? (n_out + GGML_VK_INKLING2_CTRL_DOWN_ROWS - 1u) / GGML_VK_INKLING2_CTRL_DOWN_ROWS : n_out;
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a_buf, b_buf, w_buf, dst_buf }, pc, { gx, n_tok, 1u });
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

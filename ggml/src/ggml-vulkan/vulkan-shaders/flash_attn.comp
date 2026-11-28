@@ -52,6 +52,7 @@ shared FLOAT_TYPEV4 tmpshv4[tmpsh_size];
 
 const uint32_t masksh_stride = Br + 1;
 shared FLOAT_TYPE masksh[Bc * masksh_stride];
+shared float rb_s_sh[Br];
 
 #ifndef MMQ
 const uint32_t qf_stride = HSK / 4 + 1;
@@ -146,6 +147,14 @@ void main() {
         }
 #endif
     }
+    if (USE_RELBIAS) {
+        if (tid < Br) {
+            const uint32_t t = (p.gqa_ratio > 1) ? gqa_iq1 : (i * Br + tid);
+            const uint32_t h = (p.gqa_ratio > 1) ? (iq2 + tid) : iq2;
+            const bool valid = (p.gqa_ratio > 1) ? (tid < N) : (t < p.nem1);
+            rb_s_sh[tid] = valid ? data_rb_s[p.neq3 + t * p.neq2 + h] : 0.0f;
+        }
+    }
     barrier();
 
     FLOAT_TYPEV4 Of[rows_per_thread][HSV_per_thread / 4];
@@ -211,52 +220,102 @@ void main() {
 
                 float max_mask = NEG_FLT_MAX_OVER_2;
                 barrier();
-                [[unroll]] for (uint32_t idx = 0; idx < Bc * Br; idx += gl_WorkGroupSize.x) {
-                    uint32_t c = (idx + tid) % Bc;
-                    uint32_t r = (idx + tid) / Bc;
-                    if (idx + tid < Bc * Br) {
+                if (USE_RELBIAS && p.gqa_ratio > 1) {
+                    const uint32_t rb_n_rows   = floatBitsToUint(p.max_bias);
+                    const uint32_t rb_tab_s1   = floatBitsToUint(p.logit_softcap);
+                    const uint32_t rb_tab_s2   = floatBitsToUint(p.m0);
+                    const uint32_t rb_pos_s1   = floatBitsToUint(p.m1);
+                    const uint32_t rb_tab_off  = p.nem2;
+                    const uint32_t rb_pos_off  = p.nem3;
+                    const uint32_t rb_mask_off = p.nek3;
+                    const uint32_t rb_mask_s1  = p.nev3;
+                    const uint32_t t           = gqa_iq1;
+                    [[unroll]] for (uint32_t c = tid; c < Bc; c += gl_WorkGroupSize.x) {
                         uint32_t kcol;
-                        bool kv_active = fa_kv_index(j * Bc + c, kcol);
-                        if (kv_active && (!nem1_bounds_check || i * Br + r < m_row_limit)) {
-                            FLOAT_TYPE m;
-                            if (USE_RELBIAS) {
-                                const uint32_t rb_n_rows   = floatBitsToUint(p.max_bias);
-                                const uint32_t rb_tab_s1   = floatBitsToUint(p.logit_softcap);
-                                const uint32_t rb_tab_s2   = floatBitsToUint(p.m0);
-                                const uint32_t rb_pos_s1   = floatBitsToUint(p.m1);
-                                const uint32_t rb_tab_off  = p.nem2;
-                                const uint32_t rb_pos_off  = p.nem3;
-                                const uint32_t rb_s_off    = p.neq3;
-                                const uint32_t rb_mask_off = p.nek3;
-                                const uint32_t rb_mask_s1  = p.nev3;
-                                const uint32_t t = (p.gqa_ratio > 1) ? gqa_iq1 : (i * Br + r);
-                                const uint32_t h = (p.gqa_ratio > 1) ? (iq2 + r) : iq2;
-                                const float raw_m = (mask_opt_bits == MASK_OPT_ALL_ZERO) ? 0.0f : float(data_m[rb_mask_off + t * rb_mask_s1 + kcol]);
-                                if (raw_m <= NEG_FLT_MAX_OVER_2) {
-                                    m = FLOAT_TYPE(raw_m);
-                                } else {
-                                    const int32_t d_raw = data_rb_pos[rb_pos_off + t * rb_pos_s1 + kcol];
-                                    const uint32_t d = uint32_t(clamp(d_raw, 0, int32_t(rb_n_rows) - 1));
-                                    const float b = data_rb_tab[rb_tab_off + t * rb_tab_s2 + h * rb_tab_s1 + d] - data_rb_s[rb_s_off + t * p.neq2 + h];
-                                    m = FLOAT_TYPE(b + raw_m);
+                        const bool kv_active = fa_kv_index(j * Bc + c, kcol);
+                        if (kv_active) {
+                            const float raw_m = (mask_opt_bits == MASK_OPT_ALL_ZERO) ? 0.0f : float(data_m[rb_mask_off + t * rb_mask_s1 + kcol]);
+                            if (raw_m <= NEG_FLT_MAX_OVER_2) {
+                                const FLOAT_TYPE m = FLOAT_TYPE(raw_m);
+                                [[unroll]] for (uint32_t r = 0; r < Br; ++r) {
+                                    if (!nem1_bounds_check || r < m_row_limit) {
+                                        masksh[c * masksh_stride + r] = m;
+                                        max_mask = max(max_mask, float(m));
+                                    } else {
+                                        masksh[c * masksh_stride + r] = FLOAT_TYPE(0);
+                                    }
                                 }
                             } else {
-                                m = FLOAT_TYPE(data_m[m_offset + (i * Br + r) * m_stride + kcol]);
+                                const int32_t d_raw = data_rb_pos[rb_pos_off + t * rb_pos_s1 + kcol];
+                                const uint32_t d = uint32_t(clamp(d_raw, 0, int32_t(rb_n_rows) - 1));
+                                const uint32_t tab_base = rb_tab_off + t * rb_tab_s2 + iq2 * rb_tab_s1 + d;
+                                [[unroll]] for (uint32_t r = 0; r < Br; ++r) {
+                                    if (!nem1_bounds_check || r < m_row_limit) {
+                                        const float b = data_rb_tab[tab_base + r * rb_tab_s1] - rb_s_sh[r];
+                                        const FLOAT_TYPE m = FLOAT_TYPE(b + raw_m);
+                                        masksh[c * masksh_stride + r] = m;
+                                        max_mask = max(max_mask, float(m));
+                                    } else {
+                                        masksh[c * masksh_stride + r] = FLOAT_TYPE(0);
+                                    }
+                                }
                             }
-                            masksh[c * masksh_stride + r] = m;
-                            max_mask = max(max_mask, float(m));
                         } else {
+                            [[unroll]] for (uint32_t r = 0; r < Br; ++r) {
 #if defined(FLOAT16)
-                            masksh[c * masksh_stride + r] = USE_SPARSE ? FLOAT_TYPE(NEG_FLT16_MAX) : FLOAT_TYPE(0);
+                                masksh[c * masksh_stride + r] = USE_SPARSE ? FLOAT_TYPE(NEG_FLT16_MAX) : FLOAT_TYPE(0);
 #else
-                            masksh[c * masksh_stride + r] = USE_SPARSE ? FLOAT_TYPE(NEG_FLT_MAX_OVER_2) : FLOAT_TYPE(0);
+                                masksh[c * masksh_stride + r] = USE_SPARSE ? FLOAT_TYPE(NEG_FLT_MAX_OVER_2) : FLOAT_TYPE(0);
 #endif
+                            }
+                        }
+                    }
+                } else {
+                    [[unroll]] for (uint32_t idx = 0; idx < Bc * Br; idx += gl_WorkGroupSize.x) {
+                        uint32_t c = (idx + tid) % Bc;
+                        uint32_t r = (idx + tid) / Bc;
+                        if (idx + tid < Bc * Br) {
+                            uint32_t kcol;
+                            bool kv_active = fa_kv_index(j * Bc + c, kcol);
+                            if (kv_active && (!nem1_bounds_check || i * Br + r < m_row_limit)) {
+                                FLOAT_TYPE m;
+                                if (USE_RELBIAS) {
+                                    const uint32_t rb_n_rows   = floatBitsToUint(p.max_bias);
+                                    const uint32_t rb_tab_s1   = floatBitsToUint(p.logit_softcap);
+                                    const uint32_t rb_tab_s2   = floatBitsToUint(p.m0);
+                                    const uint32_t rb_pos_s1   = floatBitsToUint(p.m1);
+                                    const uint32_t rb_tab_off  = p.nem2;
+                                    const uint32_t rb_pos_off  = p.nem3;
+                                    const uint32_t rb_mask_off = p.nek3;
+                                    const uint32_t rb_mask_s1  = p.nev3;
+                                    const uint32_t t = i * Br + r;
+                                    const float raw_m = (mask_opt_bits == MASK_OPT_ALL_ZERO) ? 0.0f : float(data_m[rb_mask_off + t * rb_mask_s1 + kcol]);
+                                    if (raw_m <= NEG_FLT_MAX_OVER_2) {
+                                        m = FLOAT_TYPE(raw_m);
+                                    } else {
+                                        const int32_t d_raw = data_rb_pos[rb_pos_off + t * rb_pos_s1 + kcol];
+                                        const uint32_t d = uint32_t(clamp(d_raw, 0, int32_t(rb_n_rows) - 1));
+                                        const float b = data_rb_tab[rb_tab_off + t * rb_tab_s2 + iq2 * rb_tab_s1 + d] - rb_s_sh[r];
+                                        m = FLOAT_TYPE(b + raw_m);
+                                    }
+                                } else {
+                                    m = FLOAT_TYPE(data_m[m_offset + (i * Br + r) * m_stride + kcol]);
+                                }
+                                masksh[c * masksh_stride + r] = m;
+                                max_mask = max(max_mask, float(m));
+                            } else {
+#if defined(FLOAT16)
+                                masksh[c * masksh_stride + r] = USE_SPARSE ? FLOAT_TYPE(NEG_FLT16_MAX) : FLOAT_TYPE(0);
+#else
+                                masksh[c * masksh_stride + r] = USE_SPARSE ? FLOAT_TYPE(NEG_FLT_MAX_OVER_2) : FLOAT_TYPE(0);
+#endif
+                            }
                         }
                     }
                 }
                 // skip the block if the mask is entirely -inf
+                // Top barrier above already separates the previous iteration's tmpsh reads from this write.
                 bool all_less = subgroupAll(max_mask <= NEG_FLT_MAX_OVER_2);
-                barrier();
                 if (gl_SubgroupInvocationID == 0) {
                     tmpsh[gl_SubgroupID] = all_less ? NEG_FLT_MAX_OVER_2 : 0.0f;
                 }

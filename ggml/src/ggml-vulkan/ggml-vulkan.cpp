@@ -1275,7 +1275,9 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
     } else {
         // row_split 1 means higher register use per row, so block size has to be adjusted
         if (result.row_split == 1) {
-            result.block_rows = n_rows == 2 ? 2 : ((n_rows <= 4 || reduce_block_rows) ? 4 : 8);
+            result.block_rows = n_rows == 2 ? 2 :
+                                (device->architecture == INTEL_XE2 && n_rows == 3) ? 3 :
+                                ((n_rows <= 4 || reduce_block_rows) ? 4 : 8);
         } else {
             result.block_rows = n_rows <= 4 ? 4 : ((n_rows <= 8 || reduce_block_rows) ? 8 : 16);
         }
@@ -4217,7 +4219,25 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_inkling2_mix[2][1],       "inkling2_mix_s16_q2_f32",  inkling2_mix_s16_q2_f32_len,  inkling2_mix_s16_q2_f32_data,  "main", 4, sizeof(vk_op_inkling2_mix_push_constants),         {1, 1, 1},   {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_inkling2_mix[2][2],       "inkling2_mix_s16_q3_f32",  inkling2_mix_s16_q3_f32_len,  inkling2_mix_s16_q3_f32_data,  "main", 4, sizeof(vk_op_inkling2_mix_push_constants),         {1, 1, 1},   {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_inkling2_mix[2][3],       "inkling2_mix_s16_q4_f32",  inkling2_mix_s16_q4_f32_len,  inkling2_mix_s16_q4_f32_data,  "main", 4, sizeof(vk_op_inkling2_mix_push_constants),         {1, 1, 1},   {}, 1);
+    if (device->subgroup_arithmetic && device->subgroup_require_full_support &&
+        device->subgroup_min_size >= 16 &&
+        device->properties.limits.maxComputeWorkGroupInvocations >= 1024) {
+#define INK_MIX_SG(S, SI, Q) \
+        ggml_vk_create_pipeline(device, device->pipeline_inkling2_mix_sg[SI][Q - 1], "inkling2_mix_sg_s" #S "_q" #Q "_f32", \
+            inkling2_mix_sg_s##S##_q##Q##_f32_len, inkling2_mix_sg_s##S##_q##Q##_f32_data, "main", 4, \
+            sizeof(vk_op_inkling2_mix_push_constants), {1, 1, 1}, {1024}, 1, false, true)
+        INK_MIX_SG(4, 0, 1);  INK_MIX_SG(4, 0, 2);  INK_MIX_SG(4, 0, 3);  INK_MIX_SG(4, 0, 4);
+        INK_MIX_SG(8, 1, 1);  INK_MIX_SG(8, 1, 2);  INK_MIX_SG(8, 1, 3);  INK_MIX_SG(8, 1, 4);
+        INK_MIX_SG(16, 2, 1); INK_MIX_SG(16, 2, 2); INK_MIX_SG(16, 2, 3); INK_MIX_SG(16, 2, 4);
+#undef INK_MIX_SG
+    }
     ggml_vk_create_pipeline(device, device->pipeline_inkling2_ctrl_down_f32,   "inkling2_ctrl_down_f32",   inkling2_ctrl_down_f32_len,   inkling2_ctrl_down_f32_data,   "main", 4, sizeof(vk_op_inkling2_ctrl_down_push_constants),   {1, 1, 1},   {}, 1);
+    if (device->subgroup_arithmetic && device->subgroup_require_full_support &&
+        device->properties.limits.maxComputeWorkGroupInvocations >= 512) {
+        ggml_vk_create_pipeline(device, device->pipeline_inkling2_ctrl_down_sg_f32, "inkling2_ctrl_down_sg_f32",
+            inkling2_ctrl_down_sg_f32_len, inkling2_ctrl_down_sg_f32_data, "main", 4,
+            sizeof(vk_op_inkling2_ctrl_down_push_constants), {1, 1, 1}, {512}, 1, false, true);
+    }
     ggml_vk_create_pipeline(device, device->pipeline_inkling2_ctrl_out_f32,    "inkling2_ctrl_out_f32",    inkling2_ctrl_out_f32_len,    inkling2_ctrl_out_f32_data,    "main", 6, sizeof(vk_op_inkling2_ctrl_out_push_constants),    {1, 1, 1},   {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_inkling2_ctrl_norm_f32,   "inkling2_ctrl_norm_f32",   inkling2_ctrl_norm_f32_len,   inkling2_ctrl_norm_f32_data,   "main", 3, sizeof(vk_op_inkling2_ctrl_norm_push_constants),   {1, 1, 1},   {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_inkling2_ctrl_tail_f32,   "inkling2_ctrl_tail_f32",   inkling2_ctrl_tail_f32_len,   inkling2_ctrl_tail_f32_data,   "main", 5, sizeof(vk_op_inkling2_ctrl_tail_push_constants),   {1, 1, 1},   {}, 1);
@@ -9136,8 +9156,9 @@ bool ggml_vk_flash_attn_scalar_shmem_support(const vk_device& device, const vk_f
     }
 
     const uint32_t occupancy_limiter = std::max(params.limit_occupancy_shmem, 1u) * 4 * sizeof(float);
+    const uint32_t rb_s_sh = Br * sizeof(float);
 
-    const uint32_t total_size = tmpsh + tmpshv4 + masksh + iq_shmem + Qf + kvsh + kblocksh_size + occupancy_limiter;
+    const uint32_t total_size = tmpsh + tmpshv4 + masksh + iq_shmem + Qf + kvsh + kblocksh_size + occupancy_limiter + rb_s_sh;
     const bool supported = total_size <= device->properties.limits.maxComputeSharedMemorySize;
 
     VK_LOG_DEBUG("ggml_vk_flash_attn_scalar_shmem_support(HSK=" << hsk << ", HSV=" << hsv << ", mmq=" << mmq << ", total_size=" << total_size << ", supported=" << supported);

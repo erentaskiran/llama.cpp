@@ -406,7 +406,11 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         ggml_build_forward_expand(gf, sinks);
 
         // project r on the bias table first, then gather by distance: only the gathered bias is n_kv x n_tokens x n_head
-        ggml_tensor * table = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
+        ggml_tensor *& rel_bias_pad = padded_rel_bias[layer.attn_rel_bias];
+        if (!rel_bias_pad) {
+            rel_bias_pad = ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0);
+        }
+        ggml_tensor * table = ggml_mul_mat(ctx0, rel_bias_pad, Rcur);
 
         // Cap materialized full-attention per-head relative-bias mask size (n_kv x n_chunk x n_head)
         // so large ubatches (256/512) fit in VRAM even at 128K context while preserving exact math and relbias fusion.

@@ -1019,7 +1019,9 @@ struct vk_device_struct {
     vk_pipeline pipeline_inkling2_conv_state_f32;
     vk_pipeline pipeline_inkling2_conv_dyn_f32;
     vk_pipeline pipeline_inkling2_mix[3][4];
+    vk_pipeline pipeline_inkling2_mix_sg[3][4];
     vk_pipeline pipeline_inkling2_ctrl_down_f32;
+    vk_pipeline pipeline_inkling2_ctrl_down_sg_f32;
     vk_pipeline pipeline_inkling2_ctrl_out_f32;
     vk_pipeline pipeline_inkling2_ctrl_norm_f32;
     vk_pipeline pipeline_inkling2_ctrl_tail_f32;
@@ -1323,6 +1325,9 @@ class vk_perf_logger {
     std::map<std::string, std::vector<uint64_t>> flops;
     uint32_t print_count {};
 };
+
+static constexpr uint32_t GGML_VK_INKLING2_MIX_SG_MAX_TOK   = 8;
+static constexpr uint32_t GGML_VK_INKLING2_CTRL_DOWN_ROWS   = 2;
 
 enum ggml_vk_inkling2_type {
     GGML_VK_INKLING2_NONE = 0,

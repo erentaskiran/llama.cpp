@@ -1,0 +1,165 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Small-batch (decode) INKLING2_MIX: one WG per token, BLOCK threads, vec4 I/O.
+// Host guarantees: n % 4 == 0, all offsets/strides % 4 == 0 (floats), subgroup size >= MAX_STATES.
+layout(constant_id = 0) const uint BLOCK = 1024u;
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly  buffer P { vec4 data_p[]; };
+layout(binding = 1) readonly  buffer X { vec4 data_x[]; };
+layout(binding = 2) readonly  buffer Q { vec4 data_q[]; };
+layout(binding = 3) writeonly buffer D { vec4 data_d[]; };
+
+layout(push_constant) uniform parameter {
+    uint n;
+    uint n_states;
+    uint n_tok;
+    uint p_off;
+    uint x_off;
+    uint q_off;
+    uint dst_off;
+    uint p_s1;
+    uint p_s2;
+    uint x_s2;
+    uint q_s1;
+    float eps;
+    float scale;
+    uint _pad;
+} p;
+
+const uint NK     = 1u + MAX_STATES * N_Q;
+const uint MAX_SG = 64u;   // BLOCK (<= 1024) / min subgroup size (16)
+const uint SB     = 4u;    // states per load batch: every load of a batch is in flight at once
+
+shared float s_part[NK * MAX_SG];          // [k][subgroup]
+shared float s_w[N_Q * MAX_STATES];
+
+void main() {
+    const uint t = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    if (t >= p.n_tok) {
+        return;                              // uniform per WG, before any barrier
+    }
+
+    const uint tid  = gl_LocalInvocationID.x;
+    const uint sg   = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint nsg  = gl_NumSubgroups;
+
+    const uint n4       = p.n >> 2;
+    const uint n_p      = p.n_states - 1u;     // >= 1 (n_states >= 2)
+    const uint n_p_last = max(n_p, 1u) - 1u;
+    const uint p_tok    = (p.p_off + t * p.p_s2) >> 2;
+    const uint p_s1     = p.p_s1 >> 2;
+    const uint x_tok    = (p.x_off + t * p.x_s2) >> 2;
+    const uint q_base   = p.q_off >> 2;
+    const uint q_s1     = p.q_s1 >> 2;
+    const uint y_tok    = (p.dst_off + t * N_Q * p.n) >> 2;
+
+    // ---- phase 1: per-state partial dots, state-outer (no acc[NK] -> no spill) ------------------
+    float xx = 0.0;
+    for (uint l0 = 0u; l0 < p.n_states; l0 += SB) {
+        float part[SB][N_Q];
+        [[unroll]] for (uint b = 0u; b < SB; ++b) {
+            [[unroll]] for (uint j = 0u; j < N_Q; ++j) {
+                part[b][j] = 0.0;
+            }
+        }
+        // decode: n4 = 576 <= BLOCK, so this runs at most once per thread
+        for (uint c = tid; c < n4; c += BLOCK) {
+            const vec4 xv = data_x[x_tok + c];
+            vec4 qv[N_Q];
+            [[unroll]] for (uint j = 0u; j < N_Q; ++j) {
+                qv[j] = data_q[q_base + j * q_s1 + c];
+            }
+            vec4 sv[SB];
+            [[unroll]] for (uint b = 0u; b < SB; ++b) {
+                // clamped row => unconditional, in-bounds load (redundant rows are L1 hits)
+                sv[b] = data_p[p_tok + min(l0 + b, n_p_last) * p_s1 + c];
+            }
+            [[unroll]] for (uint b = 0u; b < SB; ++b) {
+                const vec4 s = (l0 + b < n_p) ? sv[b] : xv;
+                [[unroll]] for (uint j = 0u; j < N_Q; ++j) {
+                    part[b][j] += dot(s, qv[j]);
+                }
+            }
+            if (l0 == 0u) {
+                xx += dot(xv, xv);
+            }
+        }
+        [[unroll]] for (uint b = 0u; b < SB; ++b) {
+            const uint l = l0 + b;
+            [[unroll]] for (uint j = 0u; j < N_Q; ++j) {
+                const float r = subgroupAdd(part[b][j]);
+                if (lane == 0u && l < p.n_states) {
+                    s_part[(1u + l * N_Q + j) * MAX_SG + sg] = r;
+                }
+            }
+        }
+    }
+    {
+        const float r = subgroupAdd(xx);
+        if (lane == 0u) {
+            s_part[sg] = r;                  // row 0 = ||x||^2
+        }
+    }
+    barrier();                               // barrier 1
+
+    // ---- phase 2: subgroup j does softmax for query j, lane l = state l -------------------------
+    if (sg < N_Q) {
+        const uint j = sg;
+        float xs = 0.0;
+        for (uint s = 0u; s < nsg; ++s) {
+            xs += s_part[s];                 // broadcast reads
+        }
+        const float x_scale = inversesqrt(xs / float(p.n) + p.eps);
+
+        const uint  l     = lane;
+        const bool  valid = l < p.n_states;  // n_states <= MAX_STATES <= subgroup size
+        float d = 0.0;
+        if (valid) {
+            const uint row = (1u + l * N_Q + j) * MAX_SG;
+            for (uint s = 0u; s < nsg; ++s) {
+                d += s_part[row + s];
+            }
+        }
+        const float logit = valid ? p.scale * ((l < n_p) ? d : d * x_scale) : -3.402823466e+38;
+        const float m     = subgroupMax(logit);
+        const float e     = valid ? exp(logit - m) : 0.0;
+        const float sum_e = subgroupAdd(e);
+        if (valid) {
+            s_w[j * MAX_STATES + l] = e * (1.0 / sum_e) * ((l < n_p) ? 1.0 : x_scale);
+        }
+    }
+    barrier();                               // barrier 2
+
+    // ---- phase 3: out_j = sum_l w[j][l] * s_l (same l order as the original) --------------------
+    for (uint c = tid; c < n4; c += BLOCK) {
+        vec4 o[N_Q];
+        [[unroll]] for (uint j = 0u; j < N_Q; ++j) {
+            o[j] = vec4(0.0);
+        }
+        const vec4 xv = data_x[x_tok + c];
+        for (uint l0 = 0u; l0 < p.n_states; l0 += SB) {
+            vec4 sv[SB];
+            [[unroll]] for (uint b = 0u; b < SB; ++b) {
+                sv[b] = data_p[p_tok + min(l0 + b, n_p_last) * p_s1 + c];
+            }
+            [[unroll]] for (uint b = 0u; b < SB; ++b) {
+                const uint l = l0 + b;
+                if (l < p.n_states) {
+                    const vec4 s = (l < n_p) ? sv[b] : xv;
+                    [[unroll]] for (uint j = 0u; j < N_Q; ++j) {
+                        o[j] += s * s_w[j * MAX_STATES + l];
+                    }
+                }
+            }
+        }
+        [[unroll]] for (uint j = 0u; j < N_Q; ++j) {
+            data_d[y_tok + j * n4 + c] = o[j];
+        }
+    }
+}

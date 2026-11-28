@@ -1127,9 +1127,13 @@ void process_shaders() {
             string_to_spv("inkling2_mix_s" + std::to_string(ms) + "_q" + std::to_string(nq) + "_f32",
                           "inkling2_mix.comp",
                           {{"MAX_STATES", std::to_string(ms) + "u"}, {"N_Q", std::to_string(nq) + "u"}});
+            string_to_spv("inkling2_mix_sg_s" + std::to_string(ms) + "_q" + std::to_string(nq) + "_f32",
+                          "inkling2_mix_sg.comp",
+                          {{"MAX_STATES", std::to_string(ms) + "u"}, {"N_Q", std::to_string(nq) + "u"}});
         }
     }
-    string_to_spv("inkling2_ctrl_down_f32",   "inkling2_ctrl_down.comp",   {});
+    string_to_spv("inkling2_ctrl_down_f32",    "inkling2_ctrl_down.comp",    {});
+    string_to_spv("inkling2_ctrl_down_sg_f32", "inkling2_ctrl_down_sg.comp", {{"ROWS", "2u"}});
     string_to_spv("inkling2_ctrl_out_f32",    "inkling2_ctrl_out.comp",    {});
     string_to_spv("inkling2_ctrl_norm_f32",   "inkling2_ctrl_norm.comp",   {});
     string_to_spv("inkling2_ctrl_tail_f32",   "inkling2_ctrl_tail.comp",   {});

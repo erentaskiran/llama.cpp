@@ -2556,6 +2556,7 @@ struct llama_model_inkling2 : public llama_model_base {
 
         std::map<ggml_tensor *, ggml_tensor *>                normed_block;
         std::map<std::vector<ggml_tensor *>, ggml_tensor *>   normed_prefix;
+        std::map<ggml_tensor *, ggml_tensor *>                padded_rel_bias;
         std::vector<ggml_tensor *>                            full_pos_chunks;
         std::vector<ggml_tensor *>                            full_mask_chunks;
         ggml_tensor *                                         full_zero_sinks = nullptr;

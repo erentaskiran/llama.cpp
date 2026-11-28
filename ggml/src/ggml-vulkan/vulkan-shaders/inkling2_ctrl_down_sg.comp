@@ -1,0 +1,123 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Host guarantees: n % 4 == 0, a_off/b_off/w_off and a_s1/b_s1/w_s1 % 4 == 0 (floats).
+layout(constant_id = 0) const uint BLOCK = 512u;
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+#ifndef ROWS
+#define ROWS 2u
+#endif
+
+layout(binding = 0) readonly  buffer A { vec4 data_a[]; };
+layout(binding = 1) readonly  buffer B { vec4 data_b[]; };
+layout(binding = 2) readonly  buffer W { vec4 data_w[]; };
+layout(binding = 3) writeonly buffer D { float data_d[]; };
+
+layout(push_constant) uniform parameter {
+    uint n;
+    uint n_out;
+    uint n_tok;
+    uint a_off;
+    uint b_off;
+    uint w_off;
+    uint dst_off;
+    uint a_s1;
+    uint b_s1;
+    uint w_s1;
+    float eps_a;
+    float eps_b;
+} p;
+
+const uint MAX_SG = 64u;                   // 1024 / 16
+const uint NV     = 2u + 2u * ROWS;
+shared float s_part[NV * MAX_SG];          // [value][subgroup]: sa, sb, (da_r, db_r)...
+
+void main() {
+    const uint o0 = gl_WorkGroupID.x * ROWS;
+    const uint t  = gl_WorkGroupID.y;
+    if (t >= p.n_tok) {
+        return;
+    }
+
+    const uint tid  = gl_LocalInvocationID.x;
+    const uint sg   = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint nsg  = gl_NumSubgroups;
+
+    const uint n4     = p.n >> 2;
+    const uint a_base = (p.a_off + t * p.a_s1) >> 2;
+    const uint b_base = (p.b_off + t * p.b_s1) >> 2;
+    const uint w_base = p.w_off >> 2;
+    const uint w_s1   = p.w_s1 >> 2;
+
+    float sa = 0.0, sb = 0.0;
+    float da[ROWS], db[ROWS];
+    [[unroll]] for (uint r = 0u; r < ROWS; ++r) { da[r] = 0.0; db[r] = 0.0; }
+
+    // 2 columns per thread per pass; the 2nd is clamped so all loads are unconditional (1 round trip).
+    for (uint c0 = tid; c0 < n4; c0 += 2u * BLOCK) {
+        const uint  c1  = c0 + BLOCK;
+        const bool  v1  = c1 < n4;
+        const uint  c1c = v1 ? c1 : c0;
+        const vec4 a0 = data_a[a_base + c0], a1 = data_a[a_base + c1c];
+        const vec4 b0 = data_b[b_base + c0], b1 = data_b[b_base + c1c];
+        vec4 wa0[ROWS], wa1[ROWS], wb0[ROWS], wb1[ROWS];
+        [[unroll]] for (uint r = 0u; r < ROWS; ++r) {
+            const uint wr = w_base + min(o0 + r, p.n_out - 1u) * w_s1;
+            wa0[r] = data_w[wr + c0];
+            wa1[r] = data_w[wr + c1c];
+            wb0[r] = data_w[wr + n4 + c0];
+            wb1[r] = data_w[wr + n4 + c1c];
+        }
+        sa += dot(a0, a0) + (v1 ? dot(a1, a1) : 0.0);
+        sb += dot(b0, b0) + (v1 ? dot(b1, b1) : 0.0);
+        [[unroll]] for (uint r = 0u; r < ROWS; ++r) {
+            da[r] += dot(wa0[r], a0) + (v1 ? dot(wa1[r], a1) : 0.0);
+            db[r] += dot(wb0[r], b0) + (v1 ? dot(wb1[r], b1) : 0.0);
+        }
+    }
+
+    {
+        const float r0 = subgroupAdd(sa);
+        const float r1 = subgroupAdd(sb);
+        if (lane == 0u) { s_part[sg] = r0; s_part[MAX_SG + sg] = r1; }
+        [[unroll]] for (uint r = 0u; r < ROWS; ++r) {
+            const float x = subgroupAdd(da[r]);
+            const float y = subgroupAdd(db[r]);
+            if (lane == 0u) {
+                s_part[(2u + 2u * r) * MAX_SG + sg] = x;
+                s_part[(3u + 2u * r) * MAX_SG + sg] = y;
+            }
+        }
+    }
+    barrier();                             // the only barrier
+
+    if (sg == 0u) {
+        float ta = 0.0, tb = 0.0;
+        float ua[ROWS], ub[ROWS];
+        [[unroll]] for (uint r = 0u; r < ROWS; ++r) { ua[r] = 0.0; ub[r] = 0.0; }
+        for (uint s = lane; s < nsg; s += gl_SubgroupSize) {
+            ta += s_part[s];
+            tb += s_part[MAX_SG + s];
+            [[unroll]] for (uint r = 0u; r < ROWS; ++r) {
+                ua[r] += s_part[(2u + 2u * r) * MAX_SG + s];
+                ub[r] += s_part[(3u + 2u * r) * MAX_SG + s];
+            }
+        }
+        ta = subgroupAdd(ta);
+        tb = subgroupAdd(tb);
+        const float scale_a = inversesqrt(ta / float(p.n) + p.eps_a);
+        const float scale_b = inversesqrt(tb / float(p.n) + p.eps_b);
+        [[unroll]] for (uint r = 0u; r < ROWS; ++r) {
+            const float ra = subgroupAdd(ua[r]);
+            const float rb = subgroupAdd(ub[r]);
+            if (lane == 0u && o0 + r < p.n_out) {
+                data_d[p.dst_off + t * p.n_out + o0 + r] = scale_a * ra + scale_b * rb;
+            }
+        }
+    }
+}
