@@ -4226,6 +4226,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_inkling2_relbias[0][1],   "inkling2_relbias_f16_f32", inkling2_relbias_f16_f32_len, inkling2_relbias_f16_f32_data, "main", 5, sizeof(vk_op_inkling2_relbias_push_constants),     {256, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_inkling2_relbias[1][0],   "inkling2_relbias_f32_f16", inkling2_relbias_f32_f16_len, inkling2_relbias_f32_f16_data, "main", 5, sizeof(vk_op_inkling2_relbias_push_constants),     {256, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_inkling2_relbias[1][1],   "inkling2_relbias_f32_f32", inkling2_relbias_f32_f32_len, inkling2_relbias_f32_f32_data, "main", 5, sizeof(vk_op_inkling2_relbias_push_constants),     {256, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_inkling2_moe_sum_f32,     "inkling2_moe_sum_f32",     inkling2_moe_sum_f32_len,     inkling2_moe_sum_f32_data,     "main", 5, sizeof(vk_op_inkling2_moe_sum_push_constants),     {256, 1, 1}, {}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_pool1d_f32, "pool1d_f32", pool1d_f32_len, pool1d_f32_data, "main", 2, sizeof(vk_op_pool1d_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_pool2d_f32, "pool2d_f32", pool2d_f32_len, pool2d_f32_data, "main", 2, sizeof(vk_op_pool2d_push_constants), {1, 1, 1}, {512}, 1);
@@ -6754,6 +6755,7 @@ static uint32_t ggml_vk_guess_split_k(ggml_backend_vk_context * ctx, uint32_t m,
     }
 
     const bool rdna = ctx->device->architecture == AMD_RDNA3 || ctx->device->architecture == AMD_RDNA4;
+    const bool xe2  = ctx->device->architecture == INTEL_XE2;
     uint32_t split_k = narrow_n && ctx->device->shader_core_count == 0 ? 8u : 1u;
     if ((narrow_n || rdna) && ctx->device->shader_core_count != 0 && k >= 2048 && n <= 32) {
         // Small n gives too few workgroups to hide latency, aim for 8 per CU.
@@ -6770,7 +6772,9 @@ static uint32_t ggml_vk_guess_split_k(ggml_backend_vk_context * ctx, uint32_t m,
         uint32_t n_tiles = CEIL_DIV(n, pipeline->wg_denoms[1]);
 
         if (k >= 2048) {
-            if (m_tiles * n_tiles <= ctx->device->shader_core_count / 2) {
+            if (xe2 && m <= 64 && m_tiles * n_tiles < 4 * ctx->device->shader_core_count) {
+                split_k = CEIL_DIV(4 * ctx->device->shader_core_count, m_tiles * n_tiles);
+            } else if (m_tiles * n_tiles <= ctx->device->shader_core_count / 2) {
                 split_k = ctx->device->shader_core_count / (m_tiles * n_tiles);
             } else if (m_tiles * n_tiles <= ctx->device->shader_core_count * 2 / 3) {
                 split_k = 3;

@@ -1,0 +1,73 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer X { float data_x[]; };
+layout(binding = 1) readonly buffer S { float data_s[]; };
+layout(binding = 2) readonly buffer I { int data_ids[]; };
+layout(binding = 3) readonly buffer W { float data_w[]; };
+layout(binding = 4) writeonly buffer D { float data_d[]; };
+
+layout(push_constant) uniform parameter {
+    uint n_embd;
+    uint n_used;
+    uint n_tok;
+    uint n_expert;
+    uint has_scale;
+    uint x_off;
+    uint s_off;
+    uint ids_off;
+    uint w_off;
+    uint dst_off;
+    uint x_s1;
+    uint x_s2;
+    uint ids_s1;
+    uint w_s1;
+    uint w_s2;
+    uint dst_s1;
+} p;
+
+shared float s_sc[16];
+shared float s_wt[16];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint t   = gl_WorkGroupID.y;
+    if (t >= p.n_tok) {
+        return;
+    }
+
+    if (tid < p.n_used) {
+        if (p.has_scale != 0u) {
+            const int eid = data_ids[p.ids_off + t * p.ids_s1 + tid];
+            s_sc[tid] = (uint(eid) < p.n_expert) ? data_s[p.s_off + uint(eid)] : 0.0;
+        } else {
+            s_sc[tid] = 1.0;
+        }
+        s_wt[tid] = data_w[p.w_off + t * p.w_s2 + tid * p.w_s1];
+    }
+    barrier();
+
+    const uint col = gl_WorkGroupID.x * 256u + tid;
+    if (col >= p.n_embd) {
+        return;
+    }
+
+    const uint x_base = p.x_off + t * p.x_s2 + col;
+    precise float acc = data_x[x_base];
+    if (p.has_scale != 0u) {
+        acc = acc * s_sc[0];
+    }
+    acc = acc * s_wt[0];
+
+    for (uint e = 1u; e < p.n_used; ++e) {
+        precise float v = data_x[x_base + e * p.x_s1];
+        if (p.has_scale != 0u) {
+            v = v * s_sc[e];
+        }
+        v = v * s_wt[e];
+        acc = acc + v;
+    }
+
+    data_d[p.dst_off + t * p.dst_s1 + col] = acc;
+}

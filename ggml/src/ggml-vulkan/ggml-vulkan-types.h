@@ -1025,6 +1025,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_inkling2_ctrl_tail_f32;
     vk_pipeline pipeline_inkling2_relbias_sub_f32;
     vk_pipeline pipeline_inkling2_relbias[2][2];
+    vk_pipeline pipeline_inkling2_moe_sum_f32;
     vk_pipeline pipeline_pool1d_f32;
     vk_pipeline pipeline_pool2d_f32;
     vk_pipeline pipeline_pool2d_subgroup_f32;
@@ -1337,6 +1338,7 @@ enum ggml_vk_inkling2_type {
     GGML_VK_INKLING2_CTRL_TAIL,
     GGML_VK_INKLING2_RELBIAS,
     GGML_VK_INKLING2_RELBIAS_FA,
+    GGML_VK_INKLING2_MOE_SUM,
 };
 
 struct vk_fa_relbias_params {

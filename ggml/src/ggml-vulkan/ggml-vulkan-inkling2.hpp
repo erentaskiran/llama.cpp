@@ -77,6 +77,7 @@ static const char * ggml_vk_inkling2_name(ggml_vk_inkling2_type type) {
         case GGML_VK_INKLING2_CTRL_TAIL:  return "INKLING2_CTRL_TAIL";
         case GGML_VK_INKLING2_RELBIAS:    return "INKLING2_RELBIAS";
         case GGML_VK_INKLING2_RELBIAS_FA: return "INKLING2_RELBIAS_FA";
+        case GGML_VK_INKLING2_MOE_SUM:    return "INKLING2_MOE_SUM";
         default:                          return nullptr;
     }
 }
@@ -1505,6 +1506,211 @@ static void ggml_vk_inkling2_relbias(ggml_backend_vk_context * ctx, vk_context &
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// MOE_SUM: out[i0, t] = sum_{e=0..n_used-1} ((mmid[i0, e, t] * scale[ids[e, t]]) * w[e, t])
+
+static bool ggml_vk_inkling2_match_moe_sum(const ggml_cgraph * cgraph, int i,
+                                           ggml_vk_inkling2_args & args, bool check_data) {
+    const ggml_tensor * first = cgraph->nodes[i];
+    const bool has_scale = first->op == GGML_OP_REPEAT;
+    if (!has_scale && first->op != GGML_OP_MUL) {
+        return false;
+    }
+
+    const int head_nodes = has_scale ? 4 : 1; // [REPEAT, GET_ROWS, MUL(s),] MUL(w)
+    if (i + head_nodes + 3 > cgraph->n_nodes) {
+        return false;
+    }
+
+    ggml_tensor * const * nodes = cgraph->nodes + i;
+
+    const ggml_tensor * scale   = nullptr;
+    const ggml_tensor * ids     = nullptr;
+    const ggml_tensor * mmid    = nullptr;
+    const ggml_tensor * mul_w   = nullptr;
+    const ggml_tensor * weights = nullptr;
+
+    if (has_scale) {
+        const ggml_tensor * repeat   = nodes[0];
+        const ggml_tensor * get_rows = nodes[1];
+        const ggml_tensor * mul_s    = nodes[2];
+        mul_w                        = nodes[3];
+
+        if (get_rows->op != GGML_OP_GET_ROWS || mul_s->op != GGML_OP_MUL || mul_w->op != GGML_OP_MUL) {
+            return false;
+        }
+        if (get_rows->src[0] != repeat || mul_s->src[1] != get_rows || mul_w->src[0] != mul_s) {
+            return false;
+        }
+        scale   = repeat->src[0];
+        ids     = get_rows->src[1];
+        mmid    = mul_s->src[0];
+        weights = mul_w->src[1];
+
+        if (!scale || !ids || !mmid || !weights) {
+            return false;
+        }
+        if (scale->type != GGML_TYPE_F32 || !ggml_is_contiguous(scale) ||
+            scale->ne[0] != 1 || scale->ne[2] != 1 || scale->ne[3] != 1 ||
+            repeat->ne[0] != 1 || repeat->ne[1] != scale->ne[1] || repeat->ne[3] != 1 ||
+            ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t) ||
+            (ids->nb[1] % sizeof(int32_t)) != 0 || (ids->view_offs % sizeof(int32_t)) != 0 ||
+            ids->ne[2] != 1 || ids->ne[3] != 1 ||
+            ids->ne[1] != repeat->ne[2]) {
+            return false;
+        }
+    } else {
+        mul_w   = nodes[0];
+        mmid    = mul_w->src[0];
+        weights = mul_w->src[1];
+        if (!mmid || !weights) {
+            return false;
+        }
+        // In decode (n_tok <= mul_mat_vec_max_cols), MUL_MAT_ID_MUL already fuses this MUL into the vec kernel.
+        if (mmid->ne[2] <= mul_mat_vec_max_cols) {
+            return false;
+        }
+    }
+
+    const int64_t n_embd = mmid->ne[0];
+    const int64_t n_used = mmid->ne[1];
+    const int64_t n_tok  = mmid->ne[2];
+
+    if (n_used < 2 || n_used > 16 || n_embd < 1 || n_tok < 1 || n_tok > 65535 ||
+        n_embd > UINT32_MAX || mmid->ne[3] != 1) {
+        return false;
+    }
+    if (has_scale && (ids->ne[0] != n_used || ids->ne[1] != n_tok || scale->ne[1] < 1 || scale->ne[1] > UINT32_MAX)) {
+        return false;
+    }
+    if (mmid->type != GGML_TYPE_F32 || mmid->nb[0] != sizeof(float) ||
+        (mmid->nb[1] % sizeof(float)) != 0 || (mmid->nb[2] % sizeof(float)) != 0 ||
+        (mmid->view_offs % sizeof(float)) != 0 ||
+        weights->type != GGML_TYPE_F32 || weights->nb[0] != sizeof(float) ||
+        (weights->nb[1] % sizeof(float)) != 0 || (weights->nb[2] % sizeof(float)) != 0 ||
+        (weights->view_offs % sizeof(float)) != 0 ||
+        weights->ne[0] != 1 || weights->ne[1] != n_used || weights->ne[2] != n_tok || weights->ne[3] != 1 ||
+        mul_w->type != GGML_TYPE_F32 || mul_w->nb[0] != sizeof(float) ||
+        mul_w->ne[0] != n_embd || mul_w->ne[1] != n_used || mul_w->ne[2] != n_tok || mul_w->ne[3] != 1) {
+        return false;
+    }
+
+    const int total_nodes = head_nodes + static_cast<int>(2 * n_used - 1);
+    if (total_nodes > 36 || i + total_nodes > cgraph->n_nodes) {
+        return false;
+    }
+
+    const int view_start = head_nodes;
+    const int add_start  = head_nodes + static_cast<int>(n_used);
+
+    for (int64_t e = 0; e < n_used; ++e) {
+        const ggml_tensor * v = nodes[view_start + e];
+        if (v->op != GGML_OP_VIEW || v->src[0] != mul_w ||
+            v->type != GGML_TYPE_F32 || v->nb[0] != sizeof(float) ||
+            v->ne[0] != n_embd || v->ne[1] != n_tok || v->ne[2] != 1 || v->ne[3] != 1 ||
+            v->nb[1] != mul_w->nb[2] || v->view_offs != static_cast<size_t>(e) * mul_w->nb[1]) {
+            return false;
+        }
+    }
+
+    for (int64_t e = 0; e < n_used - 1; ++e) {
+        const ggml_tensor * add = nodes[add_start + e];
+        const ggml_tensor * lhs = (e == 0) ? nodes[view_start] : nodes[add_start + e - 1];
+        const ggml_tensor * rhs = nodes[view_start + e + 1];
+        if (add->op != GGML_OP_ADD || add->src[0] != lhs || add->src[1] != rhs) {
+            return false;
+        }
+    }
+
+    ggml_tensor * dst = nodes[total_nodes - 1];
+    if (dst->type != GGML_TYPE_F32 || dst->nb[0] != sizeof(float) ||
+        (dst->nb[1] % sizeof(float)) != 0 || (dst->view_offs % sizeof(float)) != 0 ||
+        dst->ne[0] != n_embd || dst->ne[1] != n_tok || dst->ne[2] != 1 || dst->ne[3] != 1) {
+        return false;
+    }
+
+    int     idxs[36];
+    ggml_op ops[36];
+    for (int k = 0; k < total_nodes; ++k) {
+        idxs[k] = i + k;
+        ops[k]  = nodes[k]->op;
+    }
+    const int out_idx = i + total_nodes - 1;
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, total_nodes, ops, &out_idx, 1)) {
+        return false;
+    }
+
+    if (!ggml_vk_inkling2_outside(cgraph, i, total_nodes, { mmid, scale, ids, weights })) {
+        return false;
+    }
+
+    if (check_data) {
+        if (ggml_vk_tensors_overlap(dst, mmid, false) ||
+            ggml_vk_tensors_overlap(dst, weights, false) ||
+            (has_scale && (ggml_vk_tensors_overlap(dst, scale, false) ||
+                           ggml_vk_tensors_overlap(dst, ids, false)))) {
+            return false;
+        }
+    }
+
+    args.type       = GGML_VK_INKLING2_MOE_SUM;
+    args.n_nodes    = total_nodes;
+    args.write_mask = 1ULL << (total_nodes - 1);
+    args.dst        = dst;
+    args.src[0]     = mmid;
+    args.src[1]     = scale;
+    args.src[2]     = ids;
+    args.src[3]     = weights;
+    return true;
+}
+
+static void ggml_vk_inkling2_moe_sum(ggml_backend_vk_context * ctx, vk_context & subctx,
+                                     const ggml_vk_inkling2_args & args) {
+    const ggml_tensor * mmid    = args.src[0];
+    const ggml_tensor * scale   = args.src[1];
+    const ggml_tensor * ids     = args.src[2];
+    const ggml_tensor * weights = args.src[3];
+    ggml_tensor       * dst     = args.dst;
+    const bool          has_scale = (scale != nullptr);
+
+    uint32_t x_off = 0, s_off = 0, ids_off = 0, w_off = 0, dst_off = 0;
+    vk_subbuffer x_buf   = ggml_vk_inkling2_subbuf(ctx, mmid,    x_off);
+    vk_subbuffer s_buf   = has_scale ? ggml_vk_inkling2_subbuf(ctx, scale, s_off) : x_buf;
+    vk_subbuffer ids_buf = has_scale ? ggml_vk_inkling2_subbuf(ctx, ids, ids_off) : x_buf;
+    vk_subbuffer w_buf   = ggml_vk_inkling2_subbuf(ctx, weights, w_off);
+    vk_subbuffer dst_buf = ggml_vk_inkling2_subbuf(ctx, dst,     dst_off);
+
+    vk_pipeline & pipeline = ctx->device->pipeline_inkling2_moe_sum_f32;
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    const uint32_t n_embd   = static_cast<uint32_t>(mmid->ne[0]);
+    const uint32_t n_used   = static_cast<uint32_t>(mmid->ne[1]);
+    const uint32_t n_tok    = static_cast<uint32_t>(mmid->ne[2]);
+    const uint32_t n_expert = has_scale ? static_cast<uint32_t>(scale->ne[1]) : 0u;
+
+    vk_op_inkling2_moe_sum_push_constants pc = {
+        n_embd,
+        n_used,
+        n_tok,
+        n_expert,
+        has_scale ? 1u : 0u,
+        x_off,
+        s_off,
+        ids_off,
+        w_off,
+        dst_off,
+        static_cast<uint32_t>(mmid->nb[1] / sizeof(float)),
+        static_cast<uint32_t>(mmid->nb[2] / sizeof(float)),
+        has_scale ? static_cast<uint32_t>(ids->nb[1] / sizeof(int32_t)) : 0u,
+        static_cast<uint32_t>(weights->nb[1] / sizeof(float)),
+        static_cast<uint32_t>(weights->nb[2] / sizeof(float)),
+        static_cast<uint32_t>(dst->nb[1] / sizeof(float)),
+    };
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+                              { x_buf, s_buf, ids_buf, w_buf, dst_buf },
+                              pc, { n_embd, n_tok, 1u });
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 
 static bool ggml_vk_inkling2_match(const ggml_cgraph * cgraph, int i,
                                    ggml_vk_inkling2_args & args, bool check_data) {
@@ -1512,13 +1718,15 @@ static bool ggml_vk_inkling2_match(const ggml_cgraph * cgraph, int i,
     switch (cgraph->nodes[i]->op) {
         case GGML_OP_MUL:
             return ggml_vk_inkling2_match_clip(cgraph, i, args, check_data) ||
-                   ggml_vk_inkling2_match_situ(cgraph, i, args, check_data);
+                   ggml_vk_inkling2_match_situ(cgraph, i, args, check_data) ||
+                   ggml_vk_inkling2_match_moe_sum(cgraph, i, args, check_data);
         case GGML_OP_SQR:
             return ggml_vk_inkling2_match_clip(cgraph, i, args, check_data);
         case GGML_OP_SSM_CONV:
             return ggml_vk_inkling2_match_conv(cgraph, i, args, check_data);
         case GGML_OP_REPEAT:
-            return ggml_vk_inkling2_match_situ(cgraph, i, args, check_data);
+            return ggml_vk_inkling2_match_situ(cgraph, i, args, check_data) ||
+                   ggml_vk_inkling2_match_moe_sum(cgraph, i, args, check_data);
         case GGML_OP_CONCAT:
             return ggml_vk_inkling2_match_conv_state(cgraph, i, args, check_data) ||
                    ggml_vk_inkling2_match_conv_dyn(cgraph, i, args, check_data);
@@ -1582,6 +1790,9 @@ static void ggml_vk_inkling2_dispatch(ggml_backend_vk_context * ctx, vk_context 
             ggml_vk_flash_attn(ctx, subctx, fa->src[0], fa->src[1], fa->src[2], ctx->fused_inkling2.src[3], fa->src[4], fa, &rb);
             break;
         }
+        case GGML_VK_INKLING2_MOE_SUM:
+            ggml_vk_inkling2_moe_sum(ctx, subctx, ctx->fused_inkling2);
+            break;
         default:
             GGML_ABORT("unknown inkling2 fused op");
     }

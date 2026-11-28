@@ -1138,6 +1138,7 @@ void process_shaders() {
     string_to_spv("inkling2_relbias_f16_f32", "inkling2_relbias.comp", {{"MASK_TYPE", "float16_t"}, {"DST_TYPE", "float"}});
     string_to_spv("inkling2_relbias_f32_f16", "inkling2_relbias.comp", {{"MASK_TYPE", "float"},     {"DST_TYPE", "float16_t"}});
     string_to_spv("inkling2_relbias_f32_f32", "inkling2_relbias.comp", {{"MASK_TYPE", "float"},     {"DST_TYPE", "float"}});
+    string_to_spv("inkling2_moe_sum_f32",     "inkling2_moe_sum.comp", {});
 
     string_to_spv("pool1d_f32", "pool1d.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("pool2d_f32", "pool2d.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));

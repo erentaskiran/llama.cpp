@@ -929,6 +929,25 @@ struct vk_op_inkling2_relbias_push_constants {
     uint32_t mask_s1;
 };
 
+struct vk_op_inkling2_moe_sum_push_constants {
+    uint32_t n_embd;
+    uint32_t n_used;
+    uint32_t n_tok;
+    uint32_t n_expert;
+    uint32_t has_scale;
+    uint32_t x_off;
+    uint32_t s_off;
+    uint32_t ids_off;
+    uint32_t w_off;
+    uint32_t dst_off;
+    uint32_t x_s1;
+    uint32_t x_s2;
+    uint32_t ids_s1;
+    uint32_t w_s1;
+    uint32_t w_s2;
+    uint32_t dst_s1;
+};
+
 struct vk_op_pool1d_push_constants {
     uint32_t IL;
     uint32_t OL;
