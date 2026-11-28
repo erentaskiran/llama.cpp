@@ -9168,22 +9168,29 @@ bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_
     const uint32_t qstride = hsk_pad / 4 + 2;
     const uint32_t Qf = (params.q_in_regs ? 1 : Br * qstride) * f16vec4;
 
+    const bool cm_m8 = !(f32acc ? device->coopmat_support_16x16x16_f32acc : device->coopmat_support_16x16x16_f16acc) &&
+                        (f32acc ? device->coopmat_support_8x16x16_f32acc  : device->coopmat_support_8x16x16_f16acc);
+
     const uint32_t psh_stride = Br / 4 + 2;
     const uint32_t qchunk_stride = 4 * 16 / 4 + 2;
-    const uint32_t Psh = std::max(Bc * psh_stride, params.q_in_regs ? Br * qchunk_stride : 0) * f16vec4;
+    const uint32_t Psh = std::max(cm_m8 ? Br * (Bc / 4 + 2) : Bc * psh_stride,
+                                  params.q_in_regs ? Br * qchunk_stride : 0) * f16vec4;
 
     const uint32_t sfshstride = (hsk <= 128) ? (Br + 8) : Br;
     const uint32_t sfsh = Bc * sfshstride * acctype;
 
     const uint32_t kvshstride = (params.shmem_staging ? std::max(hsk_pad, hsv_pad) : MatBr) / 4 + 2;
     const uint32_t vsh_stride = MatBc / 4 * row_split;
-    const uint32_t ksh = ((kvshstride >= vsh_stride) ? (Bc * kvshstride) : (Bc * vsh_stride)) * f16vec4;
+    uint32_t ksh = ((kvshstride >= vsh_stride) ? (Bc * kvshstride) : (Bc * vsh_stride)) * f16vec4;
+    if (cm_m8) {
+        ksh = std::max(Bc * kvshstride, (params.row_split * 16) * (Bc / 4 + 2)) * f16vec4;
+    }
 
     const uint32_t slope = Br * acctype;
     const uint32_t rb_s_sh = Br * sizeof(float);
 
     uint32_t pvsh = 0;
-    if (Br <= MatBr) {
+    if (!cm_m8 && Br <= MatBr) {
         const uint32_t pvsh_elem_size = (k_type == GGML_TYPE_BF16) ? 16u : f16vec4;
         const uint32_t osh_stride = params.row_split * MatBr / 4;
         pvsh = Br * osh_stride * pvsh_elem_size;
